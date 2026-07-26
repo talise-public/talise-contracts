@@ -30,9 +30,11 @@ The Sui Move smart contracts that settle every Talise payment. Each package is i
 
 | Package | Package ID |
 |---|---|
+| **Shielded pool (private transfers)** | `0x36d80185b4ee5890f95e743142fac280952ab013310a4b609d165f20fa1f26b4` |
 | Core payments (`send`, `vault`, `auto_swap`, `receipt`) | `0xc74a7df07b4089d92f196d1db73ce0574db7f58ae0ba2b19b2a59d402958d394` |
 | Cheques + streaming | `0x4ba838c7ded1b57aededff4e825aa251858b05b720083856351dd8325094a13e` |
 | Goal vault (savings) | `0xb0898eef5734ee9ebfbdbacd9e39533d7070159d4a87287ddde8a5b331059947` |
+| Team streams (payroll) | `0xcff874d3702572ea373053304c7d384aeaa4fb041905b355471a624331954c7c` |
 
 Verify any of them on [SuiVision](https://suivision.xyz/package/0xc74a7df07b4089d92f196d1db73ce0574db7f58ae0ba2b19b2a59d402958d394).
 
