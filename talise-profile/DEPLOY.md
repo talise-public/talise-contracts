@@ -9,8 +9,29 @@ Move-doctor: 92/100 (excellent) — 0 warnings, 0 security findings; `sui move t
 
 Module `talise_profile::profile`:
 - `create(avatar, config, clock, ctx): Profile`  — first-time, returns object (PTB transfers to owner)
-- `set(&mut Profile, avatar, config, clock, ctx)` — owner-gated update
+- `set(&mut Profile, avatar, config, clock, ctx)` — SUPERSEDED, see below
 - Owner-owned, holds no funds. Emits `ProfileUpdated`.
+
+### Pending upgrade (audit remediation, not yet published)
+
+Strictly additive — `Profile` and `ProfileUpdated` layouts and every published
+signature are untouched, so a `compatible` upgrade covers it. New surface:
+
+- `create_and_keep(avatar, config, clock, ctx)` — `entry`; creates AND delivers
+  to the sender, emitting only after the transfer is settled. `create` emits
+  before the PTB commits a disposition, so its event is a claim about intent.
+- `set_v2(&mut Profile, avatar, config, clock, ctx)` — replaces `set`. Authorises
+  on native ownership and re-stamps `owner` from the sender, so a profile moved
+  by a bare `public_transfer` stays writable instead of bricking on `ENotOwner`.
+- `transfer_ownership(Profile, new_owner)` — sanctioned handoff that keeps the
+  `owner` mirror in step. Rejects `@0x0` (`EZeroRecipient = 2`).
+- `destroy(Profile)` — the missing exit; releases the storage deposit.
+
+Client follow-up (`web/app/api/profile/set/prepare/route.ts`): switch the
+moveCall targets to `create_and_keep` (drop the separate `transferObjects`) and
+`set_v2`, and make `findProfile` deterministic — the package does not enforce one
+profile per user, and `nodes[0]` of an unordered owned-objects query can flip
+between sessions, which reads to the user as the avatar reverting on its own.
 
 Backend env to set (Vercel): PROFILE_PACKAGE_ID = 0x2e09b4ab…67dd2
 

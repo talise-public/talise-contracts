@@ -18,6 +18,9 @@ use talise::compliance::{Self, ComplianceRegistry};
 const EEmpty: u64 = 760;
 const ELenMismatch: u64 = 761;
 const ESumMismatch: u64 = 762;
+// APPEND-ONLY: 760-762 are already mapped by shipped clients.
+const EZeroLeg: u64 = 763;
+const EZeroRecipient: u64 = 764;
 
 public struct BatchDisbursed has copy, drop {
     batch_id: vector<u8>,
@@ -28,9 +31,16 @@ public struct BatchDisbursed has copy, drop {
 
 /// Pay `amounts[i]` to `recipients[i]` from `funds`, atomically. Asserts the
 /// vectors are equal, non-empty, and that `sum(amounts) == funds.value` (no
-/// dust stranded, no over-draw). Screens each recipient; if ANY is denied the
-/// whole batch aborts and no one is paid. u64 add is overflow-checked by the
-/// Move VM (a malicious `amounts` that overflows aborts).
+/// dust stranded, no over-draw). Screens the PAYER and every recipient; if any
+/// is denied the whole batch aborts and no one is paid. u64 add is
+/// overflow-checked by the Move VM (a malicious `amounts` that overflows
+/// aborts).
+///
+/// Every leg must be strictly positive and must not target `@0x0`. A zero leg
+/// created an empty `Coin<T>` object at the recipient — real storage cost, no
+/// value — and still counted toward the `count` in `BatchDisbursed`, so the
+/// reconciliation anchor disagreed with the money that actually moved. `@0x0`
+/// is unrecoverable: nothing can sign for it.
 public fun pay_many<T>(
     funds: Coin<T>,
     compliance_reg: &ComplianceRegistry,
@@ -43,15 +53,24 @@ public fun pay_many<T>(
     assert!(n > 0, EEmpty);
     assert!(n == amounts.length(), ELenMismatch);
 
+    // Screen the payer too. Screening only recipients let a denied or frozen
+    // address keep originating payroll — the denylist is supposed to stop
+    // Talise moving that address's money in either direction.
+    compliance::assert_clear(compliance_reg, ctx.sender());
+
     let total = funds.value();
     let mut sum = 0u64;
-    amounts.do_ref!(|amt| sum = sum + *amt); // VM aborts on overflow
+    amounts.do_ref!(|amt| {
+        assert!(*amt > 0, EZeroLeg);
+        sum = sum + *amt // VM aborts on overflow
+    });
     assert!(sum == total, ESumMismatch);
 
     let mut bal = funds.into_balance();
     n.do!(|i| {
         let addr = recipients[i];
         let amt = amounts[i];
+        assert!(addr != @0x0, EZeroRecipient);
         compliance::assert_clear(compliance_reg, addr);
         let part = balance::split(&mut bal, amt);
         transfer::public_transfer(coin::from_balance(part, ctx), addr);

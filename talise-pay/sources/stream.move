@@ -46,6 +46,24 @@ const ETrancheNotDue: u64 = 207;
 const ENotSender: u64 = 208;
 const EWorkerAlreadyAdded: u64 = 209;
 const EWorkerNotFound: u64 = 210;
+// v2 hardening. APPEND-ONLY: 200-210 are already mapped by shipped clients,
+// so a renumber would change what a user is told went wrong.
+const EStartInPast: u64 = 211;
+const ETooManyTranches: u64 = 212;
+const EZeroRecipient: u64 = 213;
+const ENoOpTransition: u64 = 214;
+
+// ───────────────────────────────────────────────────────────────────
+// Bounds
+
+/// Hard ceiling on `num_tranches`. `claim_accrued` walks every tranche that
+/// has come due in ONE transaction, so an unbounded schedule is a gas bomb:
+/// a stream funded with, say, 10^9 tranches can never be drained or cancelled
+/// through the accrual path, permanently bricking the escrow. 1000 covers the
+/// realistic maxima (daily for ~2.7 years, weekly for ~19 years, monthly for
+/// ~83 years) with room to spare; anything past it is a schedule nobody meant
+/// to write.
+const MAX_TRANCHES: u64 = 1000;
 
 // ───────────────────────────────────────────────────────────────────
 // Objects
@@ -114,6 +132,10 @@ public struct StreamResumed has copy, drop { stream_id: ID }
 public struct WorkerAdded has copy, drop { worker: address }
 public struct WorkerRemoved has copy, drop { worker: address }
 
+/// The registry-wide kill switch flipping. Previously this transition left no
+/// trace at all, so an indexer could not tell a quiet period from a halt.
+public struct RegistryPauseChanged has copy, drop { paused: bool }
+
 // ───────────────────────────────────────────────────────────────────
 // Bootstrap
 
@@ -153,9 +175,14 @@ public fun remove_worker(
     event::emit(WorkerRemoved { worker });
 }
 
-/// Admin: global kill switch (halts ALL worker releases).
+/// Admin: global kill switch (halts ALL worker releases and blocks new
+/// funding). Rejects a no-op so every emitted transition is a real one.
 public fun set_paused(registry: &mut StreamRegistry, _cap: &StreamAdminCap, paused: bool) {
+    assert!(paused != registry.paused, ENoOpTransition);
+
     registry.paused = paused;
+
+    event::emit(RegistryPauseChanged { paused });
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -176,6 +203,91 @@ public fun create<T>(
     _clock: &Clock,
     ctx: &mut TxContext,
 ): ID {
+    open_stream<T>(
+        registry,
+        funds,
+        recipient,
+        tranche_amount,
+        num_tranches,
+        start_ms,
+        interval_ms,
+        ctx,
+    )
+}
+
+/// v2 funding. Same escrow, two guards `create` cannot express:
+///
+///   • START MUST NOT BE IN THE PAST. `create` ignores its clock, so a caller
+///     could set `start_ms` to 0 and every tranche was due the instant the
+///     object was shared — the "stream" settled in one `claim_accrued` call
+///     and the schedule the sender agreed to never existed. We require the
+///     FIRST tranche's due time (`start_ms`) to be no earlier than one
+///     interval before now, which tolerates ordinary signing latency while
+///     refusing a backdated schedule.
+///
+///   • NUM_TRANCHES MUST BE BOUNDED. See `MAX_TRANCHES`: `claim_accrued`
+///     loops over every due tranche in one transaction, so an unbounded count
+///     is a way to strand the escrow behind the gas limit.
+///
+/// `create` stays published and unchanged in shape; new clients should fund
+/// through here.
+public fun create_v2<T>(
+    registry: &mut StreamRegistry,
+    funds: Balance<T>,
+    recipient: address,
+    tranche_amount: u64,
+    num_tranches: u64,
+    start_ms: u64,
+    interval_ms: u64,
+    clock: &Clock,
+    ctx: &mut TxContext,
+): ID {
+    // Lifecycle before input, so a paused registry reports the pause rather
+    // than whichever schedule field happens to be wrong too. `open_stream`
+    // re-checks it; this keeps the abort code the same for both entries.
+    assert!(!registry.paused, ERegistryPaused);
+
+    assert!(num_tranches > 0, EBadSchedule);
+    assert!(num_tranches <= MAX_TRANCHES, ETooManyTranches);
+    assert!(interval_ms > 0, EBadSchedule);
+    // `start_ms + interval_ms` can only overflow for a schedule already far
+    // outside anything a wall clock will reach; the VM aborts there, which is
+    // the safe direction (the funding tx fails, no escrow is created).
+    assert!(start_ms + interval_ms >= clock.timestamp_ms(), EStartInPast);
+
+    open_stream<T>(
+        registry,
+        funds,
+        recipient,
+        tranche_amount,
+        num_tranches,
+        start_ms,
+        interval_ms,
+        ctx,
+    )
+}
+
+/// Shared funding body. Validation that both entries owe, in fail-fast order:
+/// registry lifecycle, then identity, then the economics of the schedule.
+fun open_stream<T>(
+    registry: &mut StreamRegistry,
+    funds: Balance<T>,
+    recipient: address,
+    tranche_amount: u64,
+    num_tranches: u64,
+    start_ms: u64,
+    interval_ms: u64,
+    ctx: &mut TxContext,
+): ID {
+    // A paused registry cannot release, so accepting new funds into it would
+    // mean taking custody of money the contract has told itself not to pay
+    // out. The exits (`claim_accrued`, `cancel_and_withdraw*`) stay ungated on
+    // purpose: a kill switch must never trap funds already escrowed.
+    assert!(!registry.paused, ERegistryPaused);
+    // Nothing can ever sign for @0x0, so a stream pointed there is money
+    // burned one tranche at a time with no way to stop it after funding.
+    assert!(recipient != @0x0, EZeroRecipient);
+
     let total = balance::value(&funds);
     assert!(total > 0, EZeroAmount);
     assert!(num_tranches > 0, EBadSchedule);
@@ -283,6 +395,18 @@ public fun release<T>(
 public fun claim_accrued<T>(stream: &mut Stream<T>, clock: &Clock, ctx: &mut TxContext) {
     assert!(!stream.cancelled, ECancelled);
     assert!(!stream.paused, EPaused);
+
+    settle_due(stream, clock, ctx);
+}
+
+/// Pay every tranche whose due time has passed to `stream.recipient`.
+///
+/// Deliberately carries NO lifecycle guards of its own: each caller decides
+/// which of `cancelled`/`paused` apply. `claim_accrued` refuses both;
+/// `cancel_and_withdraw_v2` must settle THROUGH a pause, because the sender
+/// controls the pause flag and would otherwise be able to freeze accrual and
+/// then take the frozen tranches back.
+fun settle_due<T>(stream: &mut Stream<T>, clock: &Clock, ctx: &mut TxContext) {
     while (stream.tranches_done < stream.num_tranches) {
         let due_at = stream.start_ms + stream.tranches_done * stream.interval_ms;
         if (clock.timestamp_ms() < due_at) break;
@@ -306,29 +430,82 @@ public fun claim_accrued<T>(stream: &mut Stream<T>, clock: &Clock, ctx: &mut TxC
 // ───────────────────────────────────────────────────────────────────
 // Sender controls (sender-signed)
 
+/// Sender-only. Rejects a redundant pause so `StreamPaused` always marks a
+/// real transition rather than an idempotent client retry.
 public fun pause<T>(stream: &mut Stream<T>, ctx: &TxContext) {
     assert!(ctx.sender() == stream.sender, ENotSender);
+    assert!(!stream.paused, ENoOpTransition);
+
     stream.paused = true;
+
     event::emit(StreamPaused { stream_id: object::id(stream) });
 }
 
+/// Sender-only. Rejects a resume on a stream that is not paused.
 public fun resume<T>(stream: &mut Stream<T>, ctx: &TxContext) {
     assert!(ctx.sender() == stream.sender, ENotSender);
+    assert!(stream.paused, ENoOpTransition);
+
     stream.paused = false;
+
     event::emit(StreamResumed { stream_id: object::id(stream) });
 }
 
 /// Cancel + withdraw the undistributed remainder back to the sender.
 /// Terminal. Already-released tranches stay with the recipient.
+///
+/// UNSAFE — SUPERSEDED BY `cancel_and_withdraw_v2`. DO NOT USE.
+/// This takes the WHOLE escrow with no settlement, so tranches the recipient
+/// had already earned but not yet been paid are refunded to the sender. Worse,
+/// the sender controls `pause`, and `pause` blocks `claim_accrued` — so the
+/// sender can freeze the recipient's only self-service exit and then cancel,
+/// converting vested funds back into their own. It stays published because a
+/// compatible upgrade cannot delete it; the `!cancelled` guard below at least
+/// makes it single-shot so it can no longer emit a second terminal event.
 public fun cancel_and_withdraw<T>(stream: &mut Stream<T>, ctx: &mut TxContext): Coin<T> {
     assert!(ctx.sender() == stream.sender, ENotSender);
+    assert!(!stream.cancelled, ECancelled);
+
     stream.cancelled = true;
     let remaining = balance::withdraw_all(&mut stream.escrow);
+
     event::emit(StreamCancelled {
         stream_id: object::id(stream),
         refunded: balance::value(&remaining),
         released: stream.released_amount,
     });
+
+    coin::from_balance(remaining, ctx)
+}
+
+/// Cancel, settling first. The sender gets back only what the recipient has
+/// NOT yet earned.
+///
+/// Order is the whole point: every tranche whose `due_at` has passed is paid
+/// to the recipient BEFORE the remainder is withdrawn, and that settlement
+/// ignores `stream.paused`. Pausing is the sender's own lever, so honouring it
+/// here would restore exactly the freeze-then-take sequence this function
+/// exists to close. `cancelled` is still honoured — a cancelled stream is
+/// terminal and has nothing left to settle.
+public fun cancel_and_withdraw_v2<T>(
+    stream: &mut Stream<T>,
+    clock: &Clock,
+    ctx: &mut TxContext,
+): Coin<T> {
+    assert!(ctx.sender() == stream.sender, ENotSender);
+    assert!(!stream.cancelled, ECancelled);
+
+    settle_due(stream, clock, ctx);
+
+    stream.cancelled = true;
+    let remaining = balance::withdraw_all(&mut stream.escrow);
+
+    event::emit(StreamCancelled {
+        stream_id: object::id(stream),
+        refunded: balance::value(&remaining),
+        released: stream.released_amount,
+    });
+
     coin::from_balance(remaining, ctx)
 }
 

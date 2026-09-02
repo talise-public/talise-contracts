@@ -14,6 +14,15 @@
 ///     paused-cap, expired-cap, amount-over-cap, daily-budget-exceeded,
 ///     day-rollover-resets-used_today.
 ///   * upgrade_cap_to_v2 — happy path, non-owner aborts.
+///
+/// v8 additions:
+///   * bootstrap_v8 — AdminCap-gated; seats the cap holder as admin.
+///   * validate_for_swap_v3 — rejects a foreign registry (the v7 hole), and
+///     passes on the registry the cap was minted against.
+///   * v3 extract/deposit round trip; zero-output rejection on the v1, v2 and
+///     v3 sinks.
+///   * v2 cap owner controls — pause/resume/update_bounds, no-op rejection,
+///     non-owner rejection, and retiring a shared cap by expiry.
 #[test_only]
 module talise::v7_tests;
 
@@ -23,8 +32,10 @@ use sui::{test_scenario as ts, clock::{Self, Clock}, sui::SUI};
 use talise::{
     auto_swap::{
         Self,
+        AdminCap,
         AutoSwapRegistryV2,
         AutoSwapCapV2,
+        AutoSwapCapV3,
         AutoSwapCap,
     },
     vault::{Self, TaliseVault},
@@ -525,5 +536,387 @@ fun upgrade_cap_to_v2_non_owner_aborts() {
     let c = new_clock_at(&mut scenario, 0);
     auto_swap::upgrade_cap_to_v2<SUI>(cap_v1, 5_000, &c, ts::ctx(&mut scenario));
     clock::destroy_for_testing(c);
+    ts::end(scenario);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// v8: capability-gated bootstrap, registry-bound caps, owner controls
+// ═══════════════════════════════════════════════════════════════════
+
+/// Publish v1 (which mints the one `AdminCap`) and bootstrap a v8 registry
+/// from it. Returns the registry id so a test can hold two at once.
+fun bootstrap_v8_as(scenario: &mut ts::Scenario, who: address): ID {
+    ts::next_tx(scenario, who);
+    let cap = ts::take_from_sender<AdminCap>(scenario);
+    let id = auto_swap::bootstrap_v8(&cap, ts::ctx(scenario));
+    ts::return_to_sender(scenario, cap);
+    id
+}
+
+fun publish_v1(scenario: &mut ts::Scenario) {
+    ts::next_tx(scenario, PUBLISHER);
+    auto_swap::test_init(ts::ctx(scenario));
+}
+
+#[test]
+fun bootstrap_v8_seats_the_cap_holder_as_admin() {
+    let mut scenario = ts::begin(PUBLISHER);
+    publish_v1(&mut scenario);
+    let rid = bootstrap_v8_as(&mut scenario, PUBLISHER);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let r = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    assert_eq!(auto_swap::v2_admin(&r), PUBLISHER);
+    assert!(auto_swap::v2_workers(&r).contains(&PUBLISHER));
+    ts::return_shared(r);
+    ts::end(scenario);
+}
+
+/// The v8 fix, stated as a test: a v3 cap names its registry, so a SECOND
+/// registry — even one whose admin and worker set the caller controls — is
+/// refused before any of its roles, pause flag or allowlists are consulted.
+/// Under v2 this same shape succeeded, because `validate_for_swap_v2` treated
+/// whichever registry it was handed as the authority.
+#[test, expected_failure(abort_code = auto_swap::ECapRegistryMismatch)]
+fun validate_v3_rejects_a_foreign_registry() {
+    let mut scenario = ts::begin(PUBLISHER);
+    publish_v1(&mut scenario);
+    let real = bootstrap_v8_as(&mut scenario, PUBLISHER);
+    let rogue = bootstrap_v8_as(&mut scenario, PUBLISHER);
+    setup_user_vault(&mut scenario);
+
+    // USER binds the cap to the REAL registry.
+    ts::next_tx(&mut scenario, USER);
+    let v = ts::take_shared<TaliseVault>(&scenario);
+    let r_real = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, real);
+    let c0 = new_clock_at(&mut scenario, 0);
+    vault::enable_auto_swap_v3<SUI>(
+        &v, &r_real, 1_000, 5_000, 0, &c0, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c0);
+    ts::return_shared(r_real);
+    ts::return_shared(v);
+
+    // Worker presents the ROGUE registry alongside that cap.
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut r_rogue = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rogue);
+    let mut cap = ts::take_shared<AutoSwapCapV3<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000);
+    auto_swap::test_validate_for_swap_v3<SUI>(
+        &mut r_rogue, &mut cap, 300, &c, ts::ctx(&mut scenario),
+    );
+
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap);
+    ts::return_shared(r_rogue);
+    ts::end(scenario);
+}
+
+#[test]
+fun validate_v3_happy_path_on_the_bound_registry() {
+    let mut scenario = ts::begin(PUBLISHER);
+    publish_v1(&mut scenario);
+    let rid = bootstrap_v8_as(&mut scenario, PUBLISHER);
+    setup_user_vault(&mut scenario);
+
+    ts::next_tx(&mut scenario, USER);
+    let v = ts::take_shared<TaliseVault>(&scenario);
+    let r0 = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    let c0 = new_clock_at(&mut scenario, 0);
+    vault::enable_auto_swap_v3<SUI>(
+        &v, &r0, 1_000, 5_000, 0, &c0, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c0);
+    ts::return_shared(r0);
+    ts::return_shared(v);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut r = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    let mut cap = ts::take_shared<AutoSwapCapV3<SUI>>(&scenario);
+    assert_eq!(auto_swap::cap_v3_registry(&cap), rid);
+    let c = new_clock_at(&mut scenario, 1_000);
+    auto_swap::test_validate_for_swap_v3<SUI>(
+        &mut r, &mut cap, 300, &c, ts::ctx(&mut scenario),
+    );
+    assert_eq!(auto_swap::cap_v3_used_today(&cap), 300);
+    assert_eq!(auto_swap::v2_total_validations(&r), 1);
+
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap);
+    ts::return_shared(r);
+    ts::end(scenario);
+}
+
+/// End-to-end v3 swap through the vault: extract issues a `SwapTicketV2`
+/// carrying the registry, and only the v3 sink can close it.
+#[test]
+fun v3_extract_and_deposit_round_trip() {
+    let mut scenario = ts::begin(PUBLISHER);
+    publish_v1(&mut scenario);
+    let rid = bootstrap_v8_as(&mut scenario, PUBLISHER);
+
+    // Allowlist SUI as a destination so the v3 sink accepts it.
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut r0 = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    auto_swap::add_allowed_dest<SUI>(&mut r0, ts::ctx(&mut scenario));
+    ts::return_shared(r0);
+
+    setup_user_vault(&mut scenario);
+    ts::next_tx(&mut scenario, USER);
+    let mut v = ts::take_shared<TaliseVault>(&scenario);
+    let funded = sui::coin::mint_for_testing<SUI>(10_000, ts::ctx(&mut scenario));
+    vault::deposit<SUI>(&mut v, funded, ts::ctx(&mut scenario));
+    let r1 = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    let c0 = new_clock_at(&mut scenario, 0);
+    vault::enable_auto_swap_v3<SUI>(
+        &v, &r1, 5_000, 10_000, 0, &c0, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c0);
+    ts::return_shared(r1);
+    ts::return_shared(v);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut v2 = ts::take_shared<TaliseVault>(&scenario);
+    let mut r = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    let mut cap = ts::take_shared<AutoSwapCapV3<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000);
+
+    let (extracted, ticket) = vault::auto_swap_extract_v3<SUI>(
+        &mut v2, &mut r, &mut cap, 4_000, &c, ts::ctx(&mut scenario),
+    );
+    // Stand in for the DEX: the "swap output" is the same balance back.
+    vault::auto_swap_deposit_v3<SUI>(&mut v2, &r, extracted, ticket, &c);
+    assert_eq!(vault::auto_swaps_total(&v2), 1);
+    assert_eq!(vault::balance_of<SUI>(&v2), 10_000);
+
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap);
+    ts::return_shared(r);
+    ts::return_shared(v2);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = vault::EZeroSwapOutput)]
+fun v3_deposit_rejects_zero_output() {
+    let mut scenario = ts::begin(PUBLISHER);
+    publish_v1(&mut scenario);
+    let rid = bootstrap_v8_as(&mut scenario, PUBLISHER);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut r0 = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    auto_swap::add_allowed_dest<SUI>(&mut r0, ts::ctx(&mut scenario));
+    ts::return_shared(r0);
+
+    setup_user_vault(&mut scenario);
+    ts::next_tx(&mut scenario, USER);
+    let mut v = ts::take_shared<TaliseVault>(&scenario);
+    let funded = sui::coin::mint_for_testing<SUI>(10_000, ts::ctx(&mut scenario));
+    vault::deposit<SUI>(&mut v, funded, ts::ctx(&mut scenario));
+    let r1 = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    let c0 = new_clock_at(&mut scenario, 0);
+    vault::enable_auto_swap_v3<SUI>(
+        &v, &r1, 5_000, 10_000, 0, &c0, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c0);
+    ts::return_shared(r1);
+    ts::return_shared(v);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut v2 = ts::take_shared<TaliseVault>(&scenario);
+    let mut r = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
+    let mut cap = ts::take_shared<AutoSwapCapV3<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000);
+
+    let (extracted, ticket) = vault::auto_swap_extract_v3<SUI>(
+        &mut v2, &mut r, &mut cap, 4_000, &c, ts::ctx(&mut scenario),
+    );
+    sui::balance::destroy_for_testing(extracted);
+    vault::auto_swap_deposit_v3<SUI>(
+        &mut v2, &r, sui::balance::zero<SUI>(), ticket, &c,
+    );
+
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap);
+    ts::return_shared(r);
+    ts::return_shared(v2);
+    ts::end(scenario);
+}
+
+// ───────────────────────────────────────────────────────────────────
+// v2 cap owner controls — the revocation path v7 shipped without
+
+#[test]
+fun pause_v2_revokes_and_resume_v2_restores() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_with_v2_cap(&mut scenario, 1_000, 5_000, 0);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    auto_swap::pause_v2<SUI>(&mut cap, ts::ctx(&mut scenario));
+    assert!(auto_swap::cap_v2_paused(&cap));
+    auto_swap::resume_v2<SUI>(&mut cap, ts::ctx(&mut scenario));
+    assert!(!auto_swap::cap_v2_paused(&cap));
+    ts::return_shared(cap);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = auto_swap::ECapPaused)]
+fun pause_v2_blocks_worker_validation() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_with_v2_cap(&mut scenario, 1_000, 5_000, 0);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    auto_swap::pause_v2<SUI>(&mut cap, ts::ctx(&mut scenario));
+    ts::return_shared(cap);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut r = ts::take_shared<AutoSwapRegistryV2>(&scenario);
+    let mut cap2 = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000);
+    auto_swap::test_validate_for_swap_v2<SUI>(
+        &mut r, &mut cap2, 100, &c, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap2);
+    ts::return_shared(r);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = auto_swap::ENotOwner)]
+fun pause_v2_rejects_non_owner() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_with_v2_cap(&mut scenario, 1_000, 5_000, 0);
+
+    // The cap is a SHARED object, so anyone can reference it — the owner
+    // check is what stops a stranger pausing someone else's cap.
+    ts::next_tx(&mut scenario, RANDO);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    auto_swap::pause_v2<SUI>(&mut cap, ts::ctx(&mut scenario));
+    ts::return_shared(cap);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = auto_swap::ENoOpUpdate)]
+fun pause_v2_twice_aborts() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_with_v2_cap(&mut scenario, 1_000, 5_000, 0);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    auto_swap::pause_v2<SUI>(&mut cap, ts::ctx(&mut scenario));
+    auto_swap::pause_v2<SUI>(&mut cap, ts::ctx(&mut scenario));
+    ts::return_shared(cap);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = auto_swap::ENoOpUpdate)]
+fun update_bounds_v2_rejects_identical_values() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_with_v2_cap(&mut scenario, 1_000, 5_000, 0);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    auto_swap::update_bounds_v2<SUI>(&mut cap, 1_000, 5_000, 0, ts::ctx(&mut scenario));
+    ts::return_shared(cap);
+    ts::end(scenario);
+}
+
+/// The permanent form of revocation for a shared v2 cap: it cannot be burned
+/// (it is a shared object, so `disable` cannot take it by value), but the
+/// owner can expire it.
+#[test, expected_failure(abort_code = auto_swap::ECapExpired)]
+fun update_bounds_v2_can_retire_a_cap_by_expiry() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_with_v2_cap(&mut scenario, 1_000, 5_000, 0);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    auto_swap::update_bounds_v2<SUI>(&mut cap, 1_000, 5_000, 500, ts::ctx(&mut scenario));
+    assert_eq!(auto_swap::cap_v2_expires_at_ms(&cap), 500);
+    ts::return_shared(cap);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut r = ts::take_shared<AutoSwapRegistryV2>(&scenario);
+    let mut cap2 = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000); // past the new expiry
+    auto_swap::test_validate_for_swap_v2<SUI>(
+        &mut r, &mut cap2, 100, &c, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap2);
+    ts::return_shared(r);
+    ts::end(scenario);
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Zero-output rejection on the v2 sinks
+
+/// Bootstrap v7, allowlist SUI as a destination, give USER a funded vault and
+/// a v2 cap. Leaves the registry, vault and cap shared.
+fun setup_v2_swap_fixture(scenario: &mut ts::Scenario) {
+    setup_user_with_v2_cap(scenario, 5_000, 10_000, 0);
+
+    ts::next_tx(scenario, PUBLISHER);
+    let mut r = ts::take_shared<AutoSwapRegistryV2>(scenario);
+    auto_swap::add_allowed_dest<SUI>(&mut r, ts::ctx(scenario));
+    ts::return_shared(r);
+
+    ts::next_tx(scenario, USER);
+    let mut v = ts::take_shared<TaliseVault>(scenario);
+    let funded = sui::coin::mint_for_testing<SUI>(10_000, ts::ctx(scenario));
+    vault::deposit<SUI>(&mut v, funded, ts::ctx(scenario));
+    ts::return_shared(v);
+}
+
+#[test, expected_failure(abort_code = vault::EZeroSwapOutput)]
+fun v2_deposit_rejects_zero_output() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_v2_swap_fixture(&mut scenario);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut v = ts::take_shared<TaliseVault>(&scenario);
+    let mut r = ts::take_shared<AutoSwapRegistryV2>(&scenario);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000);
+
+    let (extracted, ticket) = vault::auto_swap_extract_v2<SUI>(
+        &mut v, &mut r, &mut cap, 4_000, &c, ts::ctx(&mut scenario),
+    );
+    sui::balance::destroy_for_testing(extracted);
+    vault::auto_swap_deposit_v2<SUI>(&mut v, &r, sui::balance::zero<SUI>(), ticket, &c);
+
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap);
+    ts::return_shared(r);
+    ts::return_shared(v);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = vault::EZeroSwapOutput)]
+fun v2_deposit_to_owner_rejects_zero_output() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_v2_swap_fixture(&mut scenario);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let mut v = ts::take_shared<TaliseVault>(&scenario);
+    let mut r = ts::take_shared<AutoSwapRegistryV2>(&scenario);
+    let mut cap = ts::take_shared<AutoSwapCapV2<SUI>>(&scenario);
+    let c = new_clock_at(&mut scenario, 1_000);
+
+    // The vault still holds 6_000 SUI in the bag after the extract, so this
+    // also proves the guard reads the output rather than the flushed total.
+    let (extracted, ticket) = vault::auto_swap_extract_v2<SUI>(
+        &mut v, &mut r, &mut cap, 4_000, &c, ts::ctx(&mut scenario),
+    );
+    sui::balance::destroy_for_testing(extracted);
+    vault::auto_swap_deposit_to_owner_v2<SUI>(
+        &mut v, &r, sui::balance::zero<SUI>(), ticket, &c, ts::ctx(&mut scenario),
+    );
+
+    clock::destroy_for_testing(c);
+    ts::return_shared(cap);
+    ts::return_shared(r);
+    ts::return_shared(v);
     ts::end(scenario);
 }

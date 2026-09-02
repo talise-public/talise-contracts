@@ -32,6 +32,7 @@ use ark_groth16::{prepare_verifying_key, Groth16, ProvingKey};
 use ark_serialize::CanonicalDeserialize;
 use std::path::{Path, PathBuf};
 
+use talise_privacy_circuit::ext_data::ExtData;
 use talise_privacy_circuit::prover::{
     build_deposit_circuit_for_pool, pool_address_to_field, proof_hex, prove_deposit,
     public_inputs_hex, u256_decimal_to_field,
@@ -121,7 +122,14 @@ fn main() -> anyhow::Result<()> {
     // ---------------------------------------------------------------- step 4
     let vortex = pool_address_to_field(&pool)?;
     let root_fe = u256_decimal_to_field(&root)?;
-    let (circuit, _notes) = build_deposit_circuit_for_pool(vortex, root_fe, amount, out0, out1)?;
+    // ExtData::empty() is safe HERE and nowhere else in this crate: this proof is
+    // a VK/format round-trip artefact for `snarkjs groth16 verify` and
+    // `tests/ceremony_roundtrip_tests.move`'s raw `groth16::verify_groth16_proof`.
+    // It is never submitted to `shielded_pool::transact`, so no on-chain ExtData
+    // has to match it — any well-formed ExtData produces an equally valid proof.
+    let ext = ExtData::empty();
+    let (circuit, _notes) =
+        build_deposit_circuit_for_pool(vortex, &ext, root_fe, amount, out0, out1)?;
     let t0 = std::time::Instant::now();
     let (proof, public_inputs) = prove_deposit(&pk, circuit)?;
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;

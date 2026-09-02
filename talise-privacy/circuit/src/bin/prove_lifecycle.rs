@@ -19,13 +19,27 @@
 //! Poseidon parity gate). The harness re-derives this same root in TS and
 //! asserts equality before building the withdraw PTB.
 //!
+//! EACH LEG IS BOUND TO ITS OWN ExtData, AND THE TWO ARE DIFFERENT. Public input
+//! [0] is `context = Poseidon2(pool_field, ext_data_hash)`, so the harness must
+//! submit the deposit leg's ExtData with the deposit PTB and the withdraw leg's
+//! with the withdraw PTB — swapping them makes both proofs fail to verify.
+//!   deposit  leg: value = --amount, value_sign = true,  recipient = @0x0
+//!                 (`assert_recipient` forbids a destination on a deposit).
+//!   withdraw leg: value = --amount, value_sign = false, recipient = --recipient
+//!                 (`assert_recipient` REQUIRES a non-zero one).
+//! The relayer / fee / ciphertext flags apply to the withdraw leg, which is the
+//! only leg that pays anything out; the deposit leg is self-submitted and clean.
+//!
 //! Usage:
 //!   cargo run --release --bin prove_lifecycle -- \
-//!     --pool 0x6bcd...152c1 --amount 10000000 --empty-root <u256dec>
+//!     --pool 0x6bcd...152c1 --amount 10000000 --empty-root <u256dec> \
+//!     --recipient 0x<addr> \
+//!     [--relayer 0x<addr>] [--relayer-fee <u64>] [--enc0 <hex>] [--enc1 <hex>]
 //!
 //!   --amount      micros of USDsui (10000000 = $10.00, the per-tx cap).
 //!   --empty-root  the live empty-tree root from the pool object (decimal u256);
 //!                 bound as the deposit proof's public root.
+//!   --recipient   where the WITHDRAW leg's coin must land.
 //!
 //! Output: one JSON object on stdout (between BEGIN_LIFECYCLE_JSON / END markers)
 //! with { pool, amount, empty_root, post_deposit_root, deposit{...}, withdraw{...} }.
@@ -40,6 +54,7 @@ use std::path::Path as FsPath;
 
 use talise_privacy_circuit::circuit::TransactionCircuit;
 use talise_privacy_circuit::constants::{MERKLE_TREE_LEVEL, ZERO_VALUE};
+use talise_privacy_circuit::ext_data;
 use talise_privacy_circuit::merkle_tree::{Path, SparseMerkleTree};
 use talise_privacy_circuit::poseidon_opt::{hash1, hash3, hash4, PoseidonOptimized};
 use talise_privacy_circuit::prover::{
@@ -55,6 +70,12 @@ struct Args {
     /// non-empty pool the new deposit lands AFTER these, so the withdraw must
     /// prove membership against the real (reconstructed) tree — not an empty one.
     existing_leaves: Vec<String>,
+    // ── ExtData for the WITHDRAW leg (committed into its public input [0]) ──
+    recipient: Option<String>,
+    relayer: Option<String>,
+    relayer_fee: u64,
+    enc0: Option<String>,
+    enc1: Option<String>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -63,6 +84,11 @@ fn parse_args() -> anyhow::Result<Args> {
     let mut empty_root = None;
     let mut keys_dir = "keys".to_string();
     let mut existing_leaves: Vec<String> = Vec::new();
+    let mut recipient = None;
+    let mut relayer = None;
+    let mut relayer_fee = 0u64;
+    let mut enc0 = None;
+    let mut enc1 = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -86,8 +112,18 @@ fn parse_args() -> anyhow::Result<Args> {
             "--keys-dir" => {
                 keys_dir = it.next().ok_or_else(|| anyhow::anyhow!("--keys-dir needs a value"))?
             }
+            "--recipient" => recipient = it.next(),
+            "--relayer" => relayer = it.next(),
+            "--relayer-fee" => {
+                relayer_fee = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--relayer-fee needs a value"))?
+                    .parse::<u64>()?
+            }
+            "--enc0" => enc0 = it.next(),
+            "--enc1" => enc1 = it.next(),
             "-h" | "--help" => {
-                println!("Usage: prove_lifecycle --pool <0xADDR> --amount <u64> --empty-root <u256dec> [--existing-leaves <dec,dec,...>] [--keys-dir <dir>]");
+                println!("Usage: prove_lifecycle --pool <0xADDR> --amount <u64> --empty-root <u256dec> [--existing-leaves <dec,dec,...>] [--keys-dir <dir>] --recipient <0xADDR> [--relayer <0xADDR>] [--relayer-fee <u64>] [--enc0 <hex>] [--enc1 <hex>]");
                 std::process::exit(0);
             }
             other => anyhow::bail!("unknown arg: {other}"),
@@ -99,6 +135,11 @@ fn parse_args() -> anyhow::Result<Args> {
         empty_root: empty_root.ok_or_else(|| anyhow::anyhow!("--empty-root is required"))?,
         keys_dir,
         existing_leaves,
+        recipient,
+        relayer,
+        relayer_fee,
+        enc0,
+        enc1,
     })
 }
 
@@ -154,9 +195,15 @@ fn main() -> anyhow::Result<()> {
     assert_ne!(dnull0, dnull1, "deposit dummy nullifiers must differ");
 
     let dep_public_amount = Fr::from(args.amount);
+    // THE DEPOSIT LEG'S OWN ExtData: value = amount INTO the pool
+    // (`value_sign = true`), no recipient (`assert_recipient` forbids one on a
+    // deposit), no relayer and no fee — this leg is self-submitted by the
+    // depositor. It is DELIBERATELY not the withdraw leg's ExtData below.
+    let dep_ext = ext_data::from_cli(None, args.amount, true, None, 0, None, None)?;
     let dep_paths: [Path<MERKLE_TREE_LEVEL>; 2] = [Path::empty(), Path::empty()];
     let dep_circuit = TransactionCircuit::new(
         vortex,
+        dep_ext.hash(),
         empty_root_fe,
         dep_public_amount,
         dnull0,
@@ -208,8 +255,10 @@ fn main() -> anyhow::Result<()> {
     let note0_leaf_index = existing_count as u64; // this deposit's note0 lands here
     tree.insert_pair(note0_commitment, note1_commitment, &hasher)?;
     let post_deposit_root = tree.root();
+    // `note0_leaf_index` (== existing_count) drives the (left,right) orientation at
+    // every level and is the same value `win0_idx` feeds into wnull0 below.
     let note0_path: Path<MERKLE_TREE_LEVEL> = tree.generate_membership_proof(existing_count)?;
-    let path_root = note0_path.calculate_root(&note0_commitment, &hasher)?;
+    let path_root = note0_path.calculate_root(&note0_commitment, note0_leaf_index, &hasher)?;
     assert_eq!(path_root, post_deposit_root, "note0 membership must recompute the post-deposit root");
 
     // ══════════════════════════════════════════════════════════════════════
@@ -241,9 +290,22 @@ fn main() -> anyhow::Result<()> {
     let wcomm1 = hash4(&Fr::ZERO, &wout1_pubkey, &wout1_blinding, &vortex);
 
     let with_public_amount = Fr::ZERO - Fr::from(args.amount); // r - amount
+    // THE WITHDRAW LEG'S OWN ExtData — a DIFFERENT value from `dep_ext`. The note
+    // is spent in full, so value = amount OUT of the pool (`value_sign = false`),
+    // and the destination + relayer terms come from the operator.
+    let with_ext = ext_data::from_cli(
+        args.recipient.as_deref(),
+        args.amount,
+        false, // withdraw
+        args.relayer.as_deref(),
+        args.relayer_fee,
+        args.enc0.as_deref(),
+        args.enc1.as_deref(),
+    )?;
     let with_paths: [Path<MERKLE_TREE_LEVEL>; 2] = [note0_path, Path::empty()];
     let with_circuit = TransactionCircuit::new(
         vortex,
+        with_ext.hash(),
         post_deposit_root,
         with_public_amount,
         wnull0,
@@ -279,10 +341,26 @@ fn main() -> anyhow::Result<()> {
     eprintln!("amount (micros)   = {}", args.amount);
     eprintln!("empty_root        = {}", args.empty_root);
     eprintln!("post_deposit_root = {}", dec(&post_deposit_root));
+    eprintln!("-- ext_data, DEPOSIT leg (submit with the deposit PTB) --");
+    eprintln!("  recipient   = 0x{} (must be @0x0 on a deposit)", hex::encode(dep_ext.recipient));
+    eprintln!("  value       = {} (value_sign = true / deposit)", dep_ext.value);
+    eprintln!("  relayer     = 0x{}", hex::encode(dep_ext.relayer));
+    eprintln!("  relayer_fee = {}", dep_ext.relayer_fee);
+    eprintln!("  ext_data_hash = {}", dec(&dep_ext.hash()));
+    eprintln!("-- ext_data, WITHDRAW leg (submit with the withdraw PTB) --");
+    eprintln!("  recipient   = 0x{}", hex::encode(with_ext.recipient));
+    eprintln!("  value       = {} (value_sign = false / withdraw)", with_ext.value);
+    eprintln!("  relayer     = 0x{}", hex::encode(with_ext.relayer));
+    eprintln!("  relayer_fee = {}", with_ext.relayer_fee);
+    eprintln!("  enc0        = 0x{}", hex::encode(&with_ext.encrypted_output0));
+    eprintln!("  enc1        = 0x{}", hex::encode(&with_ext.encrypted_output1));
+    eprintln!("  ext_data_hash = {}", dec(&with_ext.hash()));
     eprintln!("vk_sui.hex (len {} bytes) = {}", vk_hex(&vk)?.len() / 2, vk_hex(&vk)?);
 
     // ── JSON artifact to stdout (machine-readable) ───────────────────────────
-    // Public-input order: [pool, root, public_value, null0, null1, comm0, comm1, hashed_secret].
+    // Public-input order: [context, root, public_value, null0, null1, comm0, comm1,
+    // hashed_secret], where context = Poseidon2(pool_field, ext_data_hash) and the
+    // two legs carry DIFFERENT ext_data_hash values.
     let json = format!(
         r#"{{"pool":"{pool}","amount":{amount},"empty_root":"{empty_root}","post_deposit_root":"{pdr}","deposit":{{"proof_hex":"{dph}","root":"{dr}","public_value":"{dpv}","input_nullifier0":"{dn0}","input_nullifier1":"{dn1}","output_commitment0":"{dc0}","output_commitment1":"{dc1}"}},"withdraw":{{"proof_hex":"{wph}","root":"{wr}","public_value":"{wpv}","input_nullifier0":"{wn0}","input_nullifier1":"{wn1}","output_commitment0":"{wc0}","output_commitment1":"{wc1}"}}}}"#,
         pool = args.pool,

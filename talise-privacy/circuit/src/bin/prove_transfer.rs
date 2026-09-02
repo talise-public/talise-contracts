@@ -20,8 +20,18 @@
 //!   3. Prove against the PERSISTED keys (keys/) and assert native
 //!      Groth16::verify == PASS.
 //!   4. PRINT proof_hex + the public inputs (decimal) in order
-//!      [pool, root, public_value(=0), null0, null1, comm0, comm1, hashed_secret]
+//!      [context, root, public_value(=0), null0, null1, comm0, comm1, hashed_secret]
 //!      AND the two OUTPUT note secrets (so they can be spent/withdrawn later).
+//!
+//! THE PROOF IS BOUND TO ITS ExtData. Public input [0] is
+//! `context = Poseidon2(pool_field, ext_data_hash)`, so the PTB must submit
+//! EXACTLY the ExtData given here. A transfer has NO public leg, so
+//! `value = 0`. `value_sign` is `true`: on the withdraw side
+//! `ext_data::public_value` returns `modulus - value`, which for `value == 0` is
+//! the modulus itself and would NOT equal the proof's `public_value` of 0 —
+//! only `value_sign = true` yields `value - relayer_fee == 0`. That also means a
+//! transfer can carry NO relayer fee (`assert_relayer_fee` refuses any fee when
+//! `value == 0`), and `assert_recipient` requires `--recipient` to stay `@0x0`.
 //!
 //! Usage:
 //!   cargo run --release --bin prove_transfer -- \
@@ -29,10 +39,12 @@
 //!       --leaves <c0>,<c1>,<c2>,... \
 //!       --in-privkey <u256dec> --in-amount <u64> \
 //!       --in-blinding <u256dec> --in-leaf-index <usize> \
-//!       [--out0 <u64> --out1 <u64>]   (default split: in-amount, 0)
+//!       [--out0 <u64> --out1 <u64>]   (default split: in-amount, 0) \
+//!       [--recipient 0x<addr>] [--relayer 0x<addr>] [--relayer-fee <u64>] \
+//!       [--enc0 <hex>] [--enc1 <hex>]
 //!
 //! Public input order (matches circuit allocation + proof.move):
-//!   [pool, root, public_value, null0, null1, comm0, comm1, hashed_secret]
+//!   [context, root, public_value, null0, null1, comm0, comm1, hashed_secret]
 
 use ark_bn254::{Bn254, Fr};
 use ark_crypto_primitives::snark::SNARK;
@@ -45,6 +57,7 @@ use std::str::FromStr;
 
 use talise_privacy_circuit::circuit::TransactionCircuit;
 use talise_privacy_circuit::constants::{MERKLE_TREE_LEVEL, ZERO_VALUE};
+use talise_privacy_circuit::ext_data;
 use talise_privacy_circuit::merkle_tree::{Path, SparseMerkleTree};
 use talise_privacy_circuit::poseidon_opt::{hash1, hash3, hash4, PoseidonOptimized};
 use talise_privacy_circuit::prover::{
@@ -62,6 +75,12 @@ struct Args {
     out0: Option<u64>,
     out1: Option<u64>,
     keys_dir: String,
+    // ── ExtData (committed into public input [0]) ──
+    recipient: Option<String>,
+    relayer: Option<String>,
+    relayer_fee: u64,
+    enc0: Option<String>,
+    enc1: Option<String>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -75,6 +94,11 @@ fn parse_args() -> anyhow::Result<Args> {
     let mut out0 = None;
     let mut out1 = None;
     let mut keys_dir = "keys".to_string();
+    let mut recipient = None;
+    let mut relayer = None;
+    let mut relayer_fee = 0u64;
+    let mut enc0 = None;
+    let mut enc1 = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -100,12 +124,19 @@ fn parse_args() -> anyhow::Result<Args> {
             "--out0" => out0 = Some(next("--out0")?.parse::<u64>()?),
             "--out1" => out1 = Some(next("--out1")?.parse::<u64>()?),
             "--keys-dir" => keys_dir = next("--keys-dir")?,
+            "--recipient" => recipient = Some(next("--recipient")?),
+            "--relayer" => relayer = Some(next("--relayer")?),
+            "--relayer-fee" => relayer_fee = next("--relayer-fee")?.parse::<u64>()?,
+            "--enc0" => enc0 = Some(next("--enc0")?),
+            "--enc1" => enc1 = Some(next("--enc1")?),
             "-h" | "--help" => {
                 println!(
                     "Usage: prove_transfer --pool <0xADDR> --root <u256dec> \
                      --leaves <c0>,<c1>,... \
                      --in-privkey <u256dec> --in-amount <u64> --in-blinding <u256dec> \
-                     --in-leaf-index <usize> [--out0 <a> --out1 <b>] [--keys-dir <dir>]"
+                     --in-leaf-index <usize> [--out0 <a> --out1 <b>] [--keys-dir <dir>] \
+                     [--recipient <0xADDR>] [--relayer <0xADDR>] [--relayer-fee <u64>] \
+                     [--enc0 <hex>] [--enc1 <hex>]"
                 );
                 std::process::exit(0);
             }
@@ -125,6 +156,11 @@ fn parse_args() -> anyhow::Result<Args> {
         out0,
         out1,
         keys_dir,
+        recipient,
+        relayer,
+        relayer_fee,
+        enc0,
+        enc1,
     })
 }
 
@@ -239,8 +275,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Membership path for the input leaf.
+    // The index DRIVES the (left,right) orientation at every level, so it must be
+    // the same index the path was generated for — and the same value fed to the
+    // nullifier as `in0_path_index` below.
     let in0_path: Path<MERKLE_TREE_LEVEL> = tree.generate_membership_proof(args.in_leaf_index)?;
-    let path_root = in0_path.calculate_root(&in0_commitment, &hasher)?;
+    let path_root =
+        in0_path.calculate_root(&in0_commitment, args.in_leaf_index as u64, &hasher)?;
     if path_root != expected_root {
         anyhow::bail!(
             "membership path for leaf {} does not recompute the on-chain root",
@@ -305,8 +345,23 @@ fn main() -> anyhow::Result<()> {
 
     let merkle_paths: [Path<MERKLE_TREE_LEVEL>; 2] = [in0_path, Path::empty()];
 
+    // THE ExtData THE PROOF IS BOUND TO. A transfer has no public leg, so
+    // `value = 0`; `value_sign = true` is the only sign for which the Move
+    // `ext_data::public_value()` (`value - relayer_fee`) equals the proof's
+    // `public_value` of 0 — the withdraw branch would yield the field modulus.
+    let ext = ext_data::from_cli(
+        args.recipient.as_deref(),
+        0,    // private internal transfer: nothing crosses the pool boundary
+        true, // see above — the only sign consistent with public_value == 0
+        args.relayer.as_deref(),
+        args.relayer_fee,
+        args.enc0.as_deref(),
+        args.enc1.as_deref(),
+    )?;
+
     let circuit = TransactionCircuit::new(
         vortex,
+        ext.hash(),
         expected_root,
         public_amount,
         null0,
@@ -352,7 +407,7 @@ fn main() -> anyhow::Result<()> {
     let vk_h = vk_hex(&vk)?;
 
     let labels = [
-        "pool/vortex",
+        "context",
         "root",
         "public_value",
         "null0",
@@ -368,9 +423,19 @@ fn main() -> anyhow::Result<()> {
     println!("  root      = {} (decimal u256)", args.root);
     println!("  in-amount = {}", args.in_amount);
     println!("  split     = {out0} + {out1}");
-    println!("  in-leaf   = index {}\n", args.in_leaf_index);
+    println!("  in-leaf   = index {}", args.in_leaf_index);
 
-    println!("public inputs (order [pool,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+    println!("\next_data (the PTB MUST submit EXACTLY this — the proof is bound to it):");
+    println!("  recipient   = 0x{}", hex::encode(ext.recipient));
+    println!("  value       = 0 (value_sign = true / private transfer)");
+    println!("  relayer     = 0x{}", hex::encode(ext.relayer));
+    println!("  relayer_fee = {}", ext.relayer_fee);
+    println!("  enc0        = 0x{}", hex::encode(&ext.encrypted_output0));
+    println!("  enc1        = 0x{}", hex::encode(&ext.encrypted_output1));
+    println!("  ext_data_hash = {}\n", ext.hash().into_bigint());
+
+    println!("public inputs (order [context,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+    println!("  (context = Poseidon2(pool_field, ext_data_hash) — NOT the bare pool field)");
     for (l, fe) in labels.iter().zip(public_inputs.iter()) {
         println!("  {l:>14} = {}", fe.into_bigint());
     }
@@ -442,7 +507,9 @@ mod tests {
 
         let in0_path = tree.generate_membership_proof(in_leaf_index).unwrap();
         assert_eq!(
-            in0_path.calculate_root(&in0_commitment, &hasher).unwrap(),
+            in0_path
+                .calculate_root(&in0_commitment, in_leaf_index as u64, &hasher)
+                .unwrap(),
             root,
             "membership path must recompute the tree root"
         );
@@ -476,8 +543,13 @@ mod tests {
 
         let public_amount = Fr::from(0u64);
 
+        // Same shape `main` builds for a transfer: value 0, value_sign true, no
+        // recipient / relayer / fee / ciphertexts.
+        let ext = ext_data::from_cli(None, 0, true, None, 0, None, None).unwrap();
+
         let circuit = TransactionCircuit::new(
             vortex,
+            ext.hash(),
             root,
             public_amount,
             null0,

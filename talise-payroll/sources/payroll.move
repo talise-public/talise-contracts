@@ -28,6 +28,10 @@ use sui::event;
 const ENotOwner: u64 = 800;
 const ELenMismatch: u64 = 801;
 const ETooMany: u64 = 802;
+// Appended after the mainnet publish of v1 (0x7a4b45…). Never renumbered.
+const EZeroRecipient: u64 = 803;
+const EDuplicateRecipient: u64 = 804;
+const ENoOpUpdate: u64 = 805;
 
 /// PTB object/size caps make very large rosters impractical anyway; this is a
 /// generous guard against an accidental unbounded vector. Large payrolls are
@@ -84,8 +88,14 @@ public struct TeamDeleted has copy, drop {
 // ───────────────────────────────────────────────────────────────────
 // Internal
 
-/// Zip three parallel vectors into `Member`s. Asserts equal length and the
-/// `MAX_MEMBERS` bound. Consumes the inputs.
+/// Zip three parallel vectors into `Member`s. Asserts equal length, the
+/// `MAX_MEMBERS` bound, and recipient hygiene. Consumes the inputs.
+///
+/// The roster carries no money, but it is the list the pay path reads and
+/// pre-fills from, so a bad entry here becomes a bad payment there: @0x0 is an
+/// unresolved handle that would send to a black hole, and a duplicate recipient
+/// silently pays the same person twice at confirm time, where the operator sees
+/// one row per line and not one row per person.
 fun build_members(
     recipients: vector<address>,
     amounts: vector<u64>,
@@ -99,8 +109,15 @@ fun build_members(
     let mut out = vector<Member>[];
     let mut i = 0;
     while (i < n) {
+        let recipient = recipients[i];
+        assert!(recipient != @0x0, EZeroRecipient);
+        let mut j = i + 1;
+        while (j < n) {
+            assert!(recipients[j] != recipient, EDuplicateRecipient);
+            j = j + 1;
+        };
         out.push_back(Member {
-            recipient: recipients[i],
+            recipient,
             amount_micro: amounts[i],
             label: labels[i],
         });
@@ -139,6 +156,10 @@ public fun create(
 
 /// Replace a team's whole roster (and name) in one call — the edit path.
 /// Owner-only. Bumps `seq`.
+///
+/// Rejects a byte-identical replacement. `seq` is the cursor consumers order and
+/// cache-bust on and `TeamUpdated` is the fact they replay, so a re-submitted
+/// form must not manufacture a transition that never happened.
 public fun set_roster(
     team: &mut Team,
     name: String,
@@ -149,6 +170,7 @@ public fun set_roster(
 ) {
     assert!(team.owner == ctx.sender(), ENotOwner);
     let members = build_members(recipients, amounts, labels);
+    assert!(team.name != name || team.members != members, ENoOpUpdate);
     let count = members.length();
     team.name = name;
     team.members = members;
@@ -297,6 +319,110 @@ fun mismatched_vectors_abort() {
             vector[string::utf8(b"")],
             sc.ctx(),
         );
+    };
+    sc.end();
+}
+
+#[test, expected_failure(abort_code = EZeroRecipient)]
+/// An unresolved handle defaulting to @0x0 must never reach the saved roster —
+/// the pay screen pre-fills from it and a black-hole row looks like any other.
+fun zero_recipient_is_rejected() {
+    let owner = @0xA11CE;
+    let bob = @0xB0B;
+    let mut sc = ts::begin(owner);
+    {
+        let _ = create(
+            string::utf8(b"T"),
+            vector[bob, @0x0],
+            vector[1_000000, 1_000000],
+            vector[string::utf8(b""), string::utf8(b"")],
+            sc.ctx(),
+        );
+    };
+    abort
+}
+
+#[test, expected_failure(abort_code = EDuplicateRecipient)]
+/// The same person twice on one roster is a double payment at confirm time,
+/// where the operator counts rows, not people.
+fun duplicate_recipient_is_rejected() {
+    let owner = @0xA11CE;
+    let bob = @0xB0B;
+    let mut sc = ts::begin(owner);
+    {
+        let _ = create(
+            string::utf8(b"T"),
+            vector[bob, bob],
+            vector[1_000000, 2_000000],
+            vector[string::utf8(b"a"), string::utf8(b"b")],
+            sc.ctx(),
+        );
+    };
+    abort
+}
+
+#[test, expected_failure(abort_code = ENoOpUpdate)]
+/// Re-submitting the identical roster is not an edit: it must not bump `seq` or
+/// emit a `TeamUpdated` for a transition that never happened.
+fun identical_roster_is_not_an_update() {
+    let owner = @0xA11CE;
+    let bob = @0xB0B;
+    let mut sc = ts::begin(owner);
+    {
+        let _ = create(
+            string::utf8(b"T"),
+            vector[bob],
+            vector[1_000000],
+            vector[string::utf8(b"lead")],
+            sc.ctx(),
+        );
+    };
+    sc.next_tx(owner);
+    {
+        let mut team = sc.take_shared<Team>();
+        set_roster(
+            &mut team,
+            string::utf8(b"T"),
+            vector[bob],
+            vector[1_000000],
+            vector[string::utf8(b"lead")],
+            sc.ctx(),
+        );
+        ts::return_shared(team);
+    };
+    abort
+}
+
+#[test]
+/// A one-field change IS a transition: only the label moves, and `seq` bumps.
+fun label_only_change_is_a_real_update() {
+    let owner = @0xA11CE;
+    let bob = @0xB0B;
+    let mut sc = ts::begin(owner);
+    {
+        let _ = create(
+            string::utf8(b"T"),
+            vector[bob],
+            vector[1_000000],
+            vector[string::utf8(b"lead")],
+            sc.ctx(),
+        );
+    };
+    sc.next_tx(owner);
+    {
+        let mut team = sc.take_shared<Team>();
+        set_roster(
+            &mut team,
+            string::utf8(b"T"),
+            vector[bob],
+            vector[1_000000],
+            vector[string::utf8(b"design lead")],
+            sc.ctx(),
+        );
+        assert!(seq(&team) == 1, 0);
+        let (_r, _a, l) = member_at(&team, 0);
+        assert!(l == string::utf8(b"design lead"), 1);
+        ts::return_shared(team);
     };
     sc.end();
 }

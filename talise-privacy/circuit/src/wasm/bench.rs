@@ -122,8 +122,13 @@ pub fn bench_prove_deposit_cached(amount: u64, out0: u64, out1: u64) -> Result<S
         let vortex = crate::prover::pool_address_to_field("0x1")
             .map_err(|e| JsValue::from_str(&format!("pool: {e}")))?;
         let root = Fr::from(0u64);
+        // Benchmark only — this proof is timed and discarded, never submitted, so
+        // any well-formed ExtData gives a representative witness. (Everywhere a
+        // proof IS submitted, the ExtData must be the real one: the chain folds
+        // its hash into public input 0.)
+        let ext = crate::prover::deposit_ext_data(amount);
         let (circuit, _notes) =
-            crate::prover::build_deposit_circuit_for_pool(vortex, root, amount, out0, out1)
+            crate::prover::build_deposit_circuit_for_pool(vortex, &ext, root, amount, out0, out1)
                 .map_err(|e| JsValue::from_str(&format!("witness: {e}")))?;
 
         let public_inputs_field = circuit.get_public_inputs();

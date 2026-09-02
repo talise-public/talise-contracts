@@ -236,3 +236,38 @@ fun frozen_escrow_blocks_release() {
     ts::return_shared(reg);
     ts::end(s);
 }
+
+#[test]
+fun set_paused_emits_and_blocks_new_escrows() {
+    // `set_paused` used to mutate silently: the one admin action that halts
+    // every cash-out was the one action an indexer could not see.
+    let mut s = ts::begin(PUBLISHER);
+    setup(&mut s);
+
+    ts::next_tx(&mut s, PUBLISHER);
+    let cap = ts::take_from_sender<RemitAdminCap>(&s);
+    let mut reg = ts::take_shared<RemitRegistry>(&s);
+    remit::set_paused(&mut reg, &cap, true);
+    assert!(remit::registry_paused(&reg));
+    ts::return_shared(reg);
+    ts::return_to_sender(&s, cap);
+
+    let effects = ts::next_tx(&mut s, PUBLISHER);
+    assert_eq!(ts::num_user_events(&effects), 1);
+
+    ts::end(s);
+}
+
+#[test, expected_failure(abort_code = remit::ENoOpTransition)]
+fun set_paused_rejects_a_no_op() {
+    let mut s = ts::begin(PUBLISHER);
+    setup(&mut s);
+
+    ts::next_tx(&mut s, PUBLISHER);
+    let cap = ts::take_from_sender<RemitAdminCap>(&s);
+    let mut reg = ts::take_shared<RemitRegistry>(&s);
+    remit::set_paused(&mut reg, &cap, false); // already false
+    ts::return_shared(reg);
+    ts::return_to_sender(&s, cap);
+    ts::end(s);
+}

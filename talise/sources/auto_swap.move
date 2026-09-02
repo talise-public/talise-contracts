@@ -62,6 +62,11 @@ const EProviderAlreadyAllowed: u64 = 218;
 const EProviderNotAllowed: u64 = 219;
 const EDestAlreadyAllowed: u64 = 220;
 
+// v8 errors. APPEND-ONLY: every code above is already mapped by shipped
+// clients, so a renumber would silently change what a wallet shows a user.
+const ECapRegistryMismatch: u64 = 221;
+const ENoOpUpdate: u64 = 222;
+
 // Defaults
 const DEFAULT_ADMIN_TRANSFER_DELAY_MS: u64 = 48 * 3600 * 1000; // 48h
 const MAX_ADMIN_TRANSFER_DELAY_MS: u64 = 60 * 24 * 3600 * 1000; // 60 days
@@ -500,6 +505,19 @@ public struct AutoSwapV2Validated has copy, drop {
 // ───────────────────────────────────────────────────────────────────
 // Bootstrap (one-shot, post-upgrade)
 
+/// UNSAFE — SUPERSEDED BY `bootstrap_v8`. DO NOT USE.
+///
+/// This function is permissionless: anyone can mint an
+/// `AutoSwapRegistryV2` in which they are `admin` AND the sole worker.
+/// Combined with `AutoSwapCapV2` having no `registry_id` field,
+/// `validate_for_swap_v2` treats whichever registry the caller passes as
+/// the authority, so an attacker-bootstrapped registry authorizes swaps
+/// against ANY v2 cap. It cannot be removed (published bytecode is
+/// forever callable), so it stays here and `bootstrap_v8` +
+/// `AutoSwapCapV3` are the safe replacements. Never pin
+/// `TALISE_AUTOSWAP_REGISTRY_V2_ID` to a registry minted by this
+/// function once v8 is live.
+///
 /// Called ONCE post-upgrade to construct the v7 registry. Anyone can
 /// call this, but the deploy runbook ensures the publisher signs the
 /// FIRST invocation immediately after the package upgrade tx. There
@@ -954,6 +972,388 @@ public fun upgrade_cap_to_v2<T>(
     transfer::share_object(new_cap);
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// v8: capability-gated bootstrap + registry-bound caps
+// ═══════════════════════════════════════════════════════════════════
+//
+// The hole v8 closes:
+//   `bootstrap_v7` is permissionless and `AutoSwapCapV2` records no
+//   registry, so `validate_for_swap_v2` authorizes against whatever
+//   `AutoSwapRegistryV2` the CALLER hands it. An attacker bootstraps
+//   their own registry (making themselves admin + worker), passes it
+//   alongside a victim's shared v2 cap, and every role, pause and
+//   allowlist check passes — against their registry. The user's cap
+//   bounds (per-swap, per-day, expiry, cap pause) still hold, so this
+//   is a bounded drain, not an unbounded one, but the operator's
+//   kill switch and worker allowlist are fully bypassed.
+//
+// WHAT A COMPATIBLE UPGRADE CANNOT DO — READ BEFORE PLANNING A DEPLOY:
+//   * `AutoSwapCapV2` cannot gain a `registry_id` field. Struct layout
+//     is frozen at publication. EXISTING v2 CAPS CANNOT BE RETROFITTED.
+//   * `bootstrap_v7` and `validate_for_swap_v2` cannot be deleted.
+//     Their published bytecode stays callable forever, so the attack
+//     above remains live against every cap that stays on v2.
+//   Therefore v8 is a MIGRATION, not a patch: each user must mint a
+//   fresh `AutoSwapCapV3` (bound to one registry at mint time) and
+//   pause — or expire, via `update_bounds_v2` — their v2 cap. Until a
+//   user migrates, their v2 cap is still reachable through the old
+//   path. Operators should treat "v2 caps outstanding" as an open risk
+//   number, not a closed finding.
+
+/// v7 cap plus the one thing v2 could not carry: the identity of the
+/// registry that is allowed to authorize swaps against it. Bound at
+/// mint time by `vault::enable_auto_swap_v3`, so a forged or orphan
+/// registry can never be substituted at call time.
+public struct AutoSwapCapV3<phantom T> has key, store {
+    id: UID,
+    /// The ONLY `AutoSwapRegistryV2` whose roles, pause flag and
+    /// allowlists govern this cap. Checked first in
+    /// `validate_for_swap_v3`.
+    registry_id: ID,
+    vault_id: ID,
+    owner: address,
+    max_per_swap: u64,
+    expires_at_ms: u64,
+    paused: bool,
+    max_per_day: u64,
+    used_today: u64,
+    day_reset_at_ms: u64,
+}
+
+/// Emitted by `validate_for_swap_v3`. Distinct from `AutoSwapV2Validated`
+/// because the registry identity is now part of the authorization fact and
+/// an existing payload's fields cannot change after publication. The worker
+/// address is deliberately absent: it is `ctx.sender()`, already carried in
+/// native event metadata.
+public struct AutoSwapV3Validated has copy, drop {
+    registry_id: ID,
+    vault_id: ID,
+    cap_id: ID,
+    amount: u64,
+    used_today_after: u64,
+    day_reset_at_ms: u64,
+    coin_type: vector<u8>,
+}
+
+/// Emitted whenever an owner moves a cap's economic bounds. Carries the
+/// old/new pair so an indexer can replay the limit history without
+/// re-reading the object at every version.
+public struct AutoSwapBoundsUpdated has copy, drop {
+    owner: address,
+    cap_id: ID,
+    old_max_per_swap: u64,
+    new_max_per_swap: u64,
+    old_max_per_day: u64,
+    new_max_per_day: u64,
+    old_expires_at_ms: u64,
+    new_expires_at_ms: u64,
+}
+
+/// Capability-gated replacement for `bootstrap_v7`. `AdminCap` was minted
+/// exactly once, at publication, to the publisher — so only the operator can
+/// mint a registry that v3 caps will ever accept. Still callable more than
+/// once (each call mints a distinct registry), which is fine now that the
+/// binding runs the other way: a cap names its registry, so an extra registry
+/// authorizes nothing.
+public fun bootstrap_v8(_cap: &AdminCap, ctx: &mut TxContext): ID {
+    let operator = ctx.sender();
+    let registry = AutoSwapRegistryV2 {
+        id: object::new(ctx),
+        admin: operator,
+        pending_admin_transfer: option::none(),
+        admin_transfer_delay_ms: DEFAULT_ADMIN_TRANSFER_DELAY_MS,
+        pending_delay_change: option::none(),
+        worker_addresses: vector[operator],
+        oncall_addresses: vector[],
+        treasury_addresses: vector[],
+        allowed_dest_types: vector[],
+        allowed_providers: vector[
+            b"CETUS",
+            b"DEEPBOOKV3",
+            b"AFTERMATH",
+            b"CETUSDLMM",
+        ],
+        paused: false,
+        total_validations: 0,
+    };
+
+    let registry_id = registry.id.to_inner();
+    event::emit(RegistryBootstrapped { registry_id, admin: operator });
+
+    transfer::share_object(registry);
+    registry_id
+}
+
+/// Mint a registry-bound v3 cap. `public(package)` for the same reason
+/// `new_cap_v2` is: only `vault::enable_auto_swap_v3` may call it, and only
+/// after asserting the minter owns the vault.
+public(package) fun new_cap_v3<T>(
+    registry: &AutoSwapRegistryV2,
+    vault_id: ID,
+    owner: address,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    clock: &Clock,
+    ctx: &mut TxContext,
+): AutoSwapCapV3<T> {
+    assert!(max_per_swap > 0, EInvalidMax);
+    assert!(max_per_day > 0, EInvalidMaxPerDay);
+    assert!(max_per_day >= max_per_swap, EInvalidMaxPerDay);
+
+    let cap = AutoSwapCapV3<T> {
+        id: object::new(ctx),
+        registry_id: object::id(registry),
+        vault_id,
+        owner,
+        max_per_swap,
+        expires_at_ms,
+        paused: false,
+        max_per_day,
+        used_today: 0,
+        day_reset_at_ms: clock.timestamp_ms() + DAY_MS,
+    };
+
+    event::emit(AutoSwapEnabled {
+        owner,
+        vault_id,
+        cap_id: object::id(&cap),
+        coin_type: type_name::with_defining_ids<T>().into_string().into_bytes(),
+        max_per_swap,
+        expires_at_ms,
+    });
+
+    cap
+}
+
+/// v3 validation. Identical to `validate_for_swap_v2` except that the
+/// registry the caller supplied must be the one the cap was minted against.
+/// That check runs FIRST: if the authority object is not the right one, no
+/// other check it performs means anything.
+public(package) fun validate_for_swap_v3<T>(
+    registry: &mut AutoSwapRegistryV2,
+    cap: &mut AutoSwapCapV3<T>,
+    amount: u64,
+    clock: &Clock,
+    ctx: &TxContext,
+) {
+    // 0. Authority identity — the check v2 could not make.
+    assert!(object::id(registry) == cap.registry_id, ECapRegistryMismatch);
+    // 1. Global pause kill switch.
+    assert!(!registry.paused, ERegistryPaused);
+    // 2. Sender must be a Worker of THAT registry.
+    assert!(registry.worker_addresses.contains(&ctx.sender()), ENotWorker);
+    // 3. Per-cap pause.
+    assert!(!cap.paused, ECapPaused);
+    // 4. Expiry (0 = no expiry).
+    let now = clock.timestamp_ms();
+    if (cap.expires_at_ms != 0) {
+        assert!(now <= cap.expires_at_ms, ECapExpired);
+    };
+    // 5. Per-swap ceiling.
+    assert!(amount <= cap.max_per_swap, EAmountExceedsCap);
+    // 6. Day rollover.
+    if (now >= cap.day_reset_at_ms) {
+        cap.used_today = 0;
+        cap.day_reset_at_ms = now + DAY_MS;
+    };
+    // 7. Overflow-safe addition (see the v2 note on why we guard u64 here).
+    assert!(amount <= U64_MAX - cap.used_today, EOverflow);
+    let new_used = cap.used_today + amount;
+    // 8. Daily budget.
+    assert!(new_used <= cap.max_per_day, EDailyBudgetExceeded);
+
+    cap.used_today = new_used;
+    registry.total_validations = registry.total_validations + 1;
+
+    event::emit(AutoSwapV3Validated {
+        registry_id: cap.registry_id,
+        vault_id: cap.vault_id,
+        cap_id: object::id(cap),
+        amount,
+        used_today_after: cap.used_today,
+        day_reset_at_ms: cap.day_reset_at_ms,
+        coin_type: type_name::with_defining_ids<T>().into_string().into_bytes(),
+    });
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Owner controls for v2 caps — the revocation path v7 shipped without
+//
+// `vault::enable_auto_swap_v2` SHARES the minted cap so a worker-signed PTB
+// can reference it. A shared cap cannot be passed by value to `disable`, and
+// v7 added no `pause`/`resume`/`update_bounds` overloads for `AutoSwapCapV2`.
+// The result: until now a v2 cap had NO revocation path at all — a user who
+// wanted out had no on-chain move to make. These three functions are that
+// move. Setting `expires_at_ms` to a past timestamp via `update_bounds_v2` is
+// the permanent form; `pause_v2` is the reversible one.
+//
+// These are also the ONLY effective remediation for the `bootstrap_v7` hole
+// on caps that already exist. An upgrade cannot retire old bytecode: the
+// previously published `validate_for_swap_v2` stays callable at its own
+// package version, so the rogue-registry path is not closed by anything
+// written here. But that old function reads `cap.paused` and
+// `cap.expires_at_ms` from the cap object, and these setters write them — so
+// state set through the new package IS honoured by the old one. Pausing or
+// expiring a v2 cap genuinely retires it across both versions. Migrating to
+// `AutoSwapCapV3` alone does not; the stale v2 cap must be neutralized too.
+
+/// Owner-only. Suspends worker validation against this cap.
+public fun pause_v2<T>(cap: &mut AutoSwapCapV2<T>, ctx: &TxContext) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(!cap.paused, ENoOpUpdate);
+
+    cap.paused = true;
+
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: true,
+    });
+}
+
+/// Owner-only. Re-enables a paused cap.
+public fun resume_v2<T>(cap: &mut AutoSwapCapV2<T>, ctx: &TxContext) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(cap.paused, ENoOpUpdate);
+
+    cap.paused = false;
+
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: false,
+    });
+}
+
+/// Owner-only. Re-bounds a v2 cap in place. Passing an `expires_at_ms` that
+/// is already in the past is the supported way to permanently retire a shared
+/// v2 cap (0 still means "no expiry", so it cannot be used to retire one).
+public fun update_bounds_v2<T>(
+    cap: &mut AutoSwapCapV2<T>,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    ctx: &TxContext,
+) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(max_per_swap > 0, EInvalidMax);
+    assert!(max_per_day > 0, EInvalidMaxPerDay);
+    assert!(max_per_day >= max_per_swap, EInvalidMaxPerDay);
+    // Every emitted old/new pair must describe a real transition.
+    assert!(
+        max_per_swap != cap.max_per_swap
+            || max_per_day != cap.max_per_day
+            || expires_at_ms != cap.expires_at_ms,
+        ENoOpUpdate,
+    );
+
+    let old_max_per_swap = cap.max_per_swap;
+    let old_max_per_day = cap.max_per_day;
+    let old_expires_at_ms = cap.expires_at_ms;
+
+    cap.max_per_swap = max_per_swap;
+    cap.max_per_day = max_per_day;
+    cap.expires_at_ms = expires_at_ms;
+
+    event::emit(AutoSwapBoundsUpdated {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        old_max_per_swap,
+        new_max_per_swap: max_per_swap,
+        old_max_per_day,
+        new_max_per_day: max_per_day,
+        old_expires_at_ms,
+        new_expires_at_ms: expires_at_ms,
+    });
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Owner controls for v3 caps — same lifecycle, so v3 does not reintroduce
+// the "no way out" gap that v2 shipped with.
+
+/// Owner-only. Suspends worker validation against this cap.
+public fun pause_v3<T>(cap: &mut AutoSwapCapV3<T>, ctx: &TxContext) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(!cap.paused, ENoOpUpdate);
+
+    cap.paused = true;
+
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: true,
+    });
+}
+
+/// Owner-only. Re-enables a paused cap.
+public fun resume_v3<T>(cap: &mut AutoSwapCapV3<T>, ctx: &TxContext) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(cap.paused, ENoOpUpdate);
+
+    cap.paused = false;
+
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: false,
+    });
+}
+
+/// Owner-only. Re-bounds a v3 cap in place; a past `expires_at_ms` retires it.
+public fun update_bounds_v3<T>(
+    cap: &mut AutoSwapCapV3<T>,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    ctx: &TxContext,
+) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(max_per_swap > 0, EInvalidMax);
+    assert!(max_per_day > 0, EInvalidMaxPerDay);
+    assert!(max_per_day >= max_per_swap, EInvalidMaxPerDay);
+    assert!(
+        max_per_swap != cap.max_per_swap
+            || max_per_day != cap.max_per_day
+            || expires_at_ms != cap.expires_at_ms,
+        ENoOpUpdate,
+    );
+
+    let old_max_per_swap = cap.max_per_swap;
+    let old_max_per_day = cap.max_per_day;
+    let old_expires_at_ms = cap.expires_at_ms;
+
+    cap.max_per_swap = max_per_swap;
+    cap.max_per_day = max_per_day;
+    cap.expires_at_ms = expires_at_ms;
+
+    event::emit(AutoSwapBoundsUpdated {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        old_max_per_swap,
+        new_max_per_swap: max_per_swap,
+        old_max_per_day,
+        new_max_per_day: max_per_day,
+        old_expires_at_ms,
+        new_expires_at_ms: expires_at_ms,
+    });
+}
+
+// ───────────────────────────────────────────────────────────────────
+// v8 read accessors
+
+public fun cap_v3_registry<T>(c: &AutoSwapCapV3<T>): ID { c.registry_id }
+public fun cap_v3_vault<T>(c: &AutoSwapCapV3<T>): ID { c.vault_id }
+public fun cap_v3_owner<T>(c: &AutoSwapCapV3<T>): address { c.owner }
+public fun cap_v3_max_per_swap<T>(c: &AutoSwapCapV3<T>): u64 { c.max_per_swap }
+public fun cap_v3_max_per_day<T>(c: &AutoSwapCapV3<T>): u64 { c.max_per_day }
+public fun cap_v3_used_today<T>(c: &AutoSwapCapV3<T>): u64 { c.used_today }
+public fun cap_v3_day_reset_at_ms<T>(c: &AutoSwapCapV3<T>): u64 {
+    c.day_reset_at_ms
+}
+public fun cap_v3_expires_at_ms<T>(c: &AutoSwapCapV3<T>): u64 { c.expires_at_ms }
+public fun cap_v3_paused<T>(c: &AutoSwapCapV3<T>): bool { c.paused }
+
 // ───────────────────────────────────────────────────────────────────
 // Internal role-check helpers
 
@@ -1039,4 +1439,15 @@ public fun test_validate_for_swap_v2<T>(
 #[test_only]
 public fun test_assert_dest_allowed<Dest>(registry: &AutoSwapRegistryV2) {
     assert_dest_allowed<Dest>(registry)
+}
+
+#[test_only]
+public fun test_validate_for_swap_v3<T>(
+    registry: &mut AutoSwapRegistryV2,
+    cap: &mut AutoSwapCapV3<T>,
+    amount: u64,
+    clock: &Clock,
+    ctx: &TxContext,
+) {
+    validate_for_swap_v3<T>(registry, cap, amount, clock, ctx)
 }

@@ -16,10 +16,14 @@
 //!   G2) ‖ proofC (32B compressed G1).
 //! * `public_inputs_hex`  — the 8 public inputs, each a 32-byte little-endian
 //!   field element, concatenated in allocation order:
-//!   [pool/vortex, root, public_value, null0, null1, comm0, comm1, hashed_secret].
+//!   [context, root, public_value, null0, null1, comm0, comm1, hashed_secret],
+//!   where `context == Poseidon2(pool_field, ext_data_hash)`. Slot 0 carries the
+//!   ExtData commitment as well as the pool binding because `sui::groth16` caps a
+//!   proof at 8 public inputs — see `crate::ext_data`.
 
 use crate::circuit::TransactionCircuit;
 use crate::constants::{MERKLE_TREE_LEVEL, N_INS, N_OUTS};
+use crate::ext_data::ExtData;
 use crate::merkle_tree::Path;
 use crate::poseidon_opt::{hash1, hash3, hash4};
 
@@ -112,22 +116,41 @@ pub fn build_deposit_circuit(
 ) -> anyhow::Result<TransactionCircuit> {
     // Pool / "vortex" domain separator — an arbitrary fixed field element for
     // the self-contained test path.
-    let (circuit, _notes) =
-        build_deposit_circuit_for_pool(Fr::from(1u64), Fr::from(0u64), amount, out0_amount, out1_amount)?;
+    let (circuit, _notes) = build_deposit_circuit_for_pool(
+        Fr::from(1u64),
+        &deposit_ext_data(amount),
+        Fr::from(0u64),
+        amount,
+        out0_amount,
+        out1_amount,
+    )?;
     Ok(circuit)
 }
 
-/// Pool-aware deposit witness. Public input [0] (`vortex`) is bound to the pool
-/// field element so it equals what `proof.move::make_public_inputs` supplies as
-/// `self.pool.to_u256().to_field()`. Public input [1] (`root`) is bound to the
-/// given root field element (`self.root.to_field()`). The `vortex` value is also
-/// the domain separator hashed into every commitment/nullifier, so output notes
-/// are bound to THIS pool — exactly what the on-chain verifier requires.
+/// The ExtData a plain self-submitted deposit carries: no recipient (nothing
+/// leaves the pool), no relayer, no fee. `value_sign == true` == value flows IN.
+pub fn deposit_ext_data(amount: u64) -> ExtData {
+    ExtData {
+        value: amount,
+        value_sign: true,
+        ..ExtData::empty()
+    }
+}
+
+/// Pool-aware deposit witness. Public input [0] (`context`) is
+/// `Poseidon2(vortex, ext_data.hash())`, matching what
+/// `proof.move::make_public_inputs` computes on chain from the pool's own address
+/// and the ExtData the transaction carries — so this witness is valid for THAT
+/// ExtData and no other. Public input [1] (`root`) is bound to the given root
+/// field element (`self.root.to_field()`). `vortex` remains the domain separator
+/// hashed into every commitment/nullifier, so output notes are bound to THIS
+/// pool — exactly what the on-chain verifier requires.
 ///
 /// Returns the circuit plus the two output-note secrets (needed to later build a
 /// withdraw spending these notes).
 pub fn build_deposit_circuit_for_pool(
     vortex: Fr,
+    ext_data: &ExtData,
     root: Fr,
     amount: u64,
     out0_amount: u64,
@@ -196,6 +219,7 @@ pub fn build_deposit_circuit_for_pool(
 
     let circuit = TransactionCircuit::new(
         vortex,
+        ext_data.hash(),
         root,
         public_amount,
         input_nullifiers[0],
@@ -349,9 +373,9 @@ mod tests {
 
         println!("\n================ TALISE PRIVACY — DEPOSIT PROOF ARTIFACTS ================");
         println!("(DEV/TEST keys, real-entropy OsRng proof; NOT a trusted-setup ceremony)\n");
-        println!("public_inputs (decimal, allocation order [pool,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+        println!("public_inputs (decimal, allocation order [context,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
         let labels = [
-            "pool/vortex",
+            "context",
             "root",
             "public_value",
             "null0",

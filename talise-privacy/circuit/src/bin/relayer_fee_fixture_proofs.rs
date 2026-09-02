@@ -1,38 +1,57 @@
-//! PHASE-0 FIXTURE PROVER for `talise_privacy::poc_relayer_fee_drain_tests`.
+//! FIXTURE PROVER for `talise_privacy::poc_relayer_fee_drain_tests`.
 //!
-//! Generates the three REAL Groth16 proofs that module pastes as constants, all
-//! bound to the deterministic `test_scenario` pool address and all verified here
+//! Generates the REAL Groth16 proofs that module pastes as constants, all bound
+//! to the deterministic `test_scenario` pool address and all verified here
 //! against the PERSISTED package VK (`constants.move::verifying_key!()`), so
-//! `sui::groth16` accepts them on-chain:
+//! `sui::groth16` accepts them on-chain.
+//!
+//! ── WHY THERE ARE NOW FIVE PROOFS AND NOT THREE ────────────────────────────
+//! This tool used to emit ONE withdraw proof and the Move test reused it for
+//! every fee value, with a comment explaining that this was fine because
+//! `ext_data.public_value()` on a withdraw is `-value` and never mentions the
+//! fee. That was true, and it was the bug: a proof committed to the value delta
+//! and to NOTHING else — not the recipient, not the relayer, not the fee. A
+//! relayer handed a user's proof could redirect the coin to itself and raise the
+//! fee, and the proof still verified.
+//!
+//! Public input 0 is now `Poseidon2(pool_field, ext_data_hash)`, so a proof is
+//! bound to EXACTLY ONE `ExtData`. One ExtData, one proof. The fact that this
+//! binary grew from three proofs to five is the fix being visible: each distinct
+//! (recipient, value, sign, relayer, fee, ciphertexts) tuple that the Move suite
+//! exercises on a SUCCESS path now needs its own proof.
+//!
+//! Fee-cap tests that must ABORT do so at step 3b, BEFORE `groth16 verify`, so
+//! they can keep reusing any well-formed proof — the Move test says which.
 //!
 //!   LEG A — DEP: an honest DEPOSIT of `--amount` into ONE note (note0 holds the
-//!           whole amount, note1 is a zero sibling). Funds the pool and gives
-//!           LEG C something real to spend. Lands at leaves 0 and 1.
+//!           whole amount, note1 is a zero sibling). Funds the pool and gives the
+//!           withdraw legs something real to spend. Lands at leaves 0 and 1.
 //!
 //!   LEG B — ATK: a trivial ALL-ZERO-VALUE internal transfer (`public_amount ==
 //!           0`), provable by anyone with no notes at all because zero-amount
 //!           inputs skip the Merkle-membership constraint. This is the leg the
 //!           F-1 drain rode on: it carries no value, so no fee is fundable, and
-//!           `shielded_pool` must now REFUSE any `relayer_fee` on it (811).
-//!           With `relayer_fee == 0` it is a legitimate private transfer and
-//!           must still succeed, leaving the pool balance untouched.
+//!           `shielded_pool` must REFUSE any `relayer_fee` on it (811). With
+//!           `relayer_fee == 0` it is a legitimate private transfer and must
+//!           still succeed, leaving the pool balance untouched.
 //!
-//!   LEG C — WD: a PARTIAL WITHDRAW of `--withdraw` that spends LEG A's note0
-//!           against the POST-DEPOSIT root, leaving `amount - withdraw` as
-//!           change in a fresh note. This is the leg a legitimate relayer fee is
-//!           payable on, and the fixture the fee-cap tests exercise.
-//!
-//! NOTE (this is the point of the F-1 fix, kept visible here): NOTHING about
-//! LEG C's proof depends on the relayer fee. `ext_data.public_value()` on a
-//! withdraw is `-value`, fee-independent, so the SAME proof is valid for fee 0,
-//! for the capped fee, and for an over-cap fee. The fee is therefore bounded
-//! ON-CHAIN, not by the circuit — see UPGRADE-PHASE0.md.
+//!   LEG C — three PARTIAL WITHDRAWs of `--withdraw`, each spending LEG A's note0
+//!           against the POST-DEPOSIT root, leaving `amount - withdraw` as change
+//!           in a fresh note. They differ ONLY in their ExtData:
+//!             WD0  relayer @0x0,      fee 0
+//!             WD1  relayer <relayer>, fee <fee-ceiling>
+//!             WD2  relayer <relayer>, fee <fee-admin-cap>
+//!           All three carry the same `--recipient`, and all three produce the
+//!           same nullifiers (they spend the same note) — which is fine, because
+//!           each Move test builds a fresh pool.
 //!
 //! Usage (the proving key is gitignored; point at wherever keygen left it):
 //!   cargo run --release --bin relayer_fee_fixture_proofs -- \
-//!     --pool 0xdba72804cc9504a82bbaa13ed4a83a0e2c6219d7e45125cf57fd10cbab957a97 \
+//!     --pool 0x<POC_POOL from fixture_binding_is_stable> \
 //!     --root 4023688209857926016730691838838984168964497755397275208674494663143007853450 \
 //!     --amount 1000000 --withdraw 400000 \
+//!     --recipient 0xB0B --relayer 0xFEE1 \
+//!     --fee-ceiling 20000 --fee-admin-cap 5000 \
 //!     --keys-dir /abs/path/to/move/talise-privacy/circuit/keys
 //!
 //! `--pool` / `--root` are the values `fixture_binding_is_stable` asserts in
@@ -41,12 +60,13 @@
 use ark_bn254::{Bn254, Fr};
 use ark_crypto_primitives::snark::SNARK;
 use ark_ff::{AdditiveGroup, PrimeField, UniformRand};
-use ark_groth16::{prepare_verifying_key, Groth16};
+use ark_groth16::{prepare_verifying_key, Groth16, ProvingKey, VerifyingKey};
 use rand::rngs::OsRng;
 use std::path::Path as FsPath;
 
 use talise_privacy_circuit::circuit::TransactionCircuit;
 use talise_privacy_circuit::constants::{MERKLE_TREE_LEVEL, ZERO_VALUE};
+use talise_privacy_circuit::ext_data::{self, ExtData};
 use talise_privacy_circuit::merkle_tree::{Path, SparseMerkleTree};
 use talise_privacy_circuit::poseidon_opt::{hash1, hash3, hash4, PoseidonOptimized};
 use talise_privacy_circuit::prover::{
@@ -63,32 +83,109 @@ fn dec(fe: &Fr) -> String {
     fe.into_bigint().to_string()
 }
 
+/// The three withdraw fixtures differ only in their ExtData, so building them is
+/// one function called three times. Everything the SNARK proves — the note being
+/// spent, its index, the change note, the conservation equation — is identical.
+#[allow(clippy::too_many_arguments)]
+struct WithdrawWitness {
+    vortex: Fr,
+    root: Fr,
+    withdraw: u64,
+    note_privkey: Fr,
+    note_amount: Fr,
+    note_blinding: Fr,
+    note_path: Path<MERKLE_TREE_LEVEL>,
+    note_index: Fr,
+    dummy_privkey: Fr,
+    dummy_blinding: Fr,
+    dummy_index: Fr,
+    out0_pubkey: Fr,
+    out0_blinding: Fr,
+    out0_amount: Fr,
+    out1_pubkey: Fr,
+    out1_blinding: Fr,
+    null0: Fr,
+    null1: Fr,
+    comm0: Fr,
+    comm1: Fr,
+}
+
+impl WithdrawWitness {
+    fn prove(
+        &self,
+        ext: &ExtData,
+        pk: &ProvingKey<Bn254>,
+        pvk: &ark_groth16::PreparedVerifyingKey<Bn254>,
+        rng: &mut OsRng,
+        label: &str,
+    ) -> anyhow::Result<(ark_groth16::Proof<Bn254>, Vec<Fr>)> {
+        let circuit = TransactionCircuit::new(
+            self.vortex,
+            ext.hash(),
+            self.root,
+            Fr::ZERO - Fr::from(self.withdraw), // public_amount = r - withdraw
+            self.null0,
+            self.null1,
+            self.comm0,
+            self.comm1,
+            Fr::ZERO,
+            Fr::ZERO,
+            [self.note_privkey, self.dummy_privkey],
+            [self.note_amount, Fr::ZERO],
+            [self.note_blinding, self.dummy_blinding],
+            [self.note_index, self.dummy_index],
+            [self.note_path, Path::empty()],
+            [self.out0_pubkey, self.out1_pubkey],
+            [self.out0_amount, Fr::ZERO],
+            [self.out0_blinding, self.out1_blinding],
+        )?;
+        let pi = circuit.get_public_inputs();
+        let proof = Groth16::<Bn254>::prove(pk, circuit, rng)
+            .map_err(|e| anyhow::anyhow!("{label} prove: {e}"))?;
+        anyhow::ensure!(
+            Groth16::<Bn254>::verify_proof(pvk, &proof, &pi).map_err(|e| anyhow::anyhow!("{e}"))?,
+            "{label} proof must verify against the persisted VK"
+        );
+        Ok((proof, pi))
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut pool = None::<String>;
     let mut root = None::<String>;
+    let mut recipient = None::<String>;
+    let mut relayer = None::<String>;
     let mut amount: u64 = 1_000_000;
     let mut withdraw: u64 = 400_000;
+    let mut fee_ceiling: u64 = 20_000;
+    let mut fee_admin_cap: u64 = 5_000;
     let mut keys_dir = "keys".to_string();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--pool" => pool = it.next(),
             "--root" => root = it.next(),
+            "--recipient" => recipient = it.next(),
+            "--relayer" => relayer = it.next(),
             "--amount" => amount = it.next().unwrap().parse()?,
             "--withdraw" => withdraw = it.next().unwrap().parse()?,
+            "--fee-ceiling" => fee_ceiling = it.next().unwrap().parse()?,
+            "--fee-admin-cap" => fee_admin_cap = it.next().unwrap().parse()?,
             "--keys-dir" => keys_dir = it.next().unwrap(),
             other => anyhow::bail!("unknown arg {other}"),
         }
     }
     let pool = pool.ok_or_else(|| anyhow::anyhow!("--pool required"))?;
     let root = root.ok_or_else(|| anyhow::anyhow!("--root required"))?;
+    let recipient = recipient.ok_or_else(|| anyhow::anyhow!("--recipient required"))?;
+    let relayer = relayer.ok_or_else(|| anyhow::anyhow!("--relayer required"))?;
     if withdraw == 0 || withdraw > amount {
         anyhow::bail!("--withdraw must be in 1..=amount");
     }
 
     let vortex = pool_address_to_field(&pool)?;
     let root_fe = u256_decimal_to_field(&root)?;
-    let (pk, vk) = load_keys(FsPath::new(&keys_dir))?;
+    let (pk, vk): (ProvingKey<Bn254>, VerifyingKey<Bn254>) = load_keys(FsPath::new(&keys_dir))?;
     let pvk = prepare_verifying_key(&vk);
     let hasher = PoseidonOptimized::new_t3();
     let empty_leaf = u256_decimal_to_field(ZERO_VALUE)?;
@@ -121,8 +218,14 @@ fn main() -> anyhow::Result<()> {
     let dep_null1 = nullifier(&din1_privkey, &din1_commitment, &din1_idx);
     assert_ne!(dep_null0, dep_null1, "deposit dummy nullifiers must differ");
 
+    // The deposit's ExtData: nothing leaves the pool, so NO recipient (a
+    // non-zero recipient on a non-withdraw leg is rejected by
+    // `ext_data::assert_recipient`), no relayer, no fee.
+    let dep_ext = ext_data::from_cli(None, amount, true, None, 0, None, None)?;
+
     let dep_circuit = TransactionCircuit::new(
         vortex,
+        dep_ext.hash(),
         root_fe,
         Fr::from(amount), // public_amount = +amount (deposit)
         dep_null0,
@@ -171,8 +274,15 @@ fn main() -> anyhow::Result<()> {
     let aout1_pubkey = hash1(&aout1_privkey);
     let atk_comm1 = hash4(&Fr::ZERO, &aout1_pubkey, &aout1_blinding, &vortex);
 
+    // The private leg's ExtData: value 0, `value_sign` false (matching what the
+    // Move test builds), no recipient, no relayer, NO FEE — a fee here is the
+    // F-1 drain and is refused at step 3b before verify is ever reached, so the
+    // drain test does not need a proof bound to a fee-bearing ExtData.
+    let atk_ext = ext_data::from_cli(None, 0, false, None, 0, None, None)?;
+
     let atk_circuit = TransactionCircuit::new(
         vortex,
+        atk_ext.hash(),
         root_fe, // the genesis root — still in the ring buffer after LEG A
         Fr::ZERO, // public_amount = 0 (internal transfer, no value)
         atk_null0,
@@ -206,13 +316,17 @@ fn main() -> anyhow::Result<()> {
     tree.insert_pair(note0_commitment, note1_commitment, &hasher)?;
     let post_deposit_root = tree.root();
     let note0_path: Path<MERKLE_TREE_LEVEL> = tree.generate_membership_proof(0)?;
+    // Index 0 — note0's REAL leaf position, and the same value fed to the
+    // nullifier below. Since the Merkle gadget became index-driven, passing any
+    // other index here would compute a different root and the proof would not
+    // even be satisfiable.
     assert_eq!(
-        note0_path.calculate_root(&note0_commitment, &hasher)?,
+        note0_path.calculate_root(&note0_commitment, 0, &hasher)?,
         post_deposit_root,
         "note0 membership must recompute the post-deposit root"
     );
 
-    // ── LEG C: partial withdraw of `withdraw`, spending LEG A's note0 ────────
+    // ── LEG C: partial withdraws of `withdraw`, spending LEG A's note0 ───────
     let win0_idx = Fr::from(0u64); // note0's real leaf index
     let wd_null0 = nullifier(&note0_privkey, &note0_commitment, &win0_idx);
     let win1_privkey = Fr::rand(&mut rng);
@@ -238,38 +352,69 @@ fn main() -> anyhow::Result<()> {
     let wout1_pubkey = hash1(&wout1_privkey);
     let wd_comm1 = hash4(&Fr::ZERO, &wout1_pubkey, &wout1_blinding, &vortex);
 
-    let wd_circuit = TransactionCircuit::new(
+    let witness = WithdrawWitness {
         vortex,
-        post_deposit_root,
-        Fr::ZERO - Fr::from(withdraw), // public_amount = r - withdraw
-        wd_null0,
-        wd_null1,
-        wd_comm0,
-        wd_comm1,
-        Fr::ZERO,
-        Fr::ZERO,
-        [note0_privkey, win1_privkey],
-        [note0_amount, Fr::ZERO],
-        [note0_blinding, win1_blinding],
-        [win0_idx, win1_idx],
-        [note0_path, Path::empty()],
-        [wout0_pubkey, wout1_pubkey],
-        [wout0_amount, Fr::ZERO],
-        [wout0_blinding, wout1_blinding],
+        root: post_deposit_root,
+        withdraw,
+        note_privkey: note0_privkey,
+        note_amount: note0_amount,
+        note_blinding: note0_blinding,
+        note_path: note0_path,
+        note_index: win0_idx,
+        dummy_privkey: win1_privkey,
+        dummy_blinding: win1_blinding,
+        dummy_index: win1_idx,
+        out0_pubkey: wout0_pubkey,
+        out0_blinding: wout0_blinding,
+        out0_amount: wout0_amount,
+        out1_pubkey: wout1_pubkey,
+        out1_blinding: wout1_blinding,
+        null0: wd_null0,
+        null1: wd_null1,
+        comm0: wd_comm0,
+        comm1: wd_comm1,
+    };
+
+    // Three ExtData shapes the Move suite drives down a SUCCESS path. Each needs
+    // its own proof now — that is the ext-data binding working.
+    let wd0_ext = ext_data::from_cli(Some(&recipient), withdraw, false, None, 0, None, None)?;
+    let wd1_ext = ext_data::from_cli(
+        Some(&recipient),
+        withdraw,
+        false,
+        Some(&relayer),
+        fee_ceiling,
+        None,
+        None,
     )?;
-    let wd_pi = wd_circuit.get_public_inputs();
-    let wd_proof = Groth16::<Bn254>::prove(&pk, wd_circuit, &mut rng)
-        .map_err(|e| anyhow::anyhow!("wd prove: {e}"))?;
-    anyhow::ensure!(
-        Groth16::<Bn254>::verify_proof(&pvk, &wd_proof, &wd_pi)
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-        "withdraw proof must verify against the persisted VK"
+    let wd2_ext = ext_data::from_cli(
+        Some(&recipient),
+        withdraw,
+        false,
+        Some(&relayer),
+        fee_admin_cap,
+        None,
+        None,
+    )?;
+
+    let (wd0_proof, wd0_pi) = witness.prove(&wd0_ext, &pk, &pvk, &mut rng, "wd0")?;
+    let (wd1_proof, wd1_pi) = witness.prove(&wd1_ext, &pk, &pvk, &mut rng, "wd1")?;
+    let (wd2_proof, _wd2_pi) = witness.prove(&wd2_ext, &pk, &pvk, &mut rng, "wd2")?;
+
+    // The whole point, asserted: three proofs of the SAME spend, differing only
+    // in their ExtData, have DIFFERENT public input 0. Before the fix they were
+    // interchangeable, which is what let a relayer redirect a withdrawal.
+    assert_ne!(
+        wd0_pi[0], wd1_pi[0],
+        "ext-data binding is not working: fee/relayer change did not move public input 0"
     );
 
     // ── Emit Move constants ──────────────────────────────────────────────────
     println!("// --- paste into poc_relayer_fee_drain_tests.move ---");
     println!("const DEPOSIT_AMOUNT: u64 = {amount};");
     println!("const WITHDRAW_AMOUNT: u64 = {withdraw};");
+    println!("const FEE_AT_BPS_CEILING: u64 = {fee_ceiling};");
+    println!("const FEE_AT_ADMIN_CAP: u64 = {fee_admin_cap};");
     println!("const DEP_PROOF: vector<u8> = x\"{}\";", proof_hex(&dep_proof)?);
     println!("const DEP_ROOT: u256 = {};", dec(&dep_pi[1]));
     println!("const DEP_PUBLIC_VALUE: u256 = {};", dec(&dep_pi[2]));
@@ -279,17 +424,31 @@ fn main() -> anyhow::Result<()> {
     println!("const DEP_COMM1: u256 = {};", dec(&dep_pi[6]));
     println!("const ATK_PROOF: vector<u8> = x\"{}\";", proof_hex(&atk_proof)?);
     println!("const ATK_ROOT: u256 = {};", dec(&atk_pi[1]));
-    println!("// ATK public_value (field, == 0) = {}", dec(&atk_pi[2]));
+    println!("// ATK public_value (field, == 0 mod r) = {}", dec(&atk_pi[2]));
     println!("const ATK_NULL0: u256 = {};", dec(&atk_pi[3]));
     println!("const ATK_NULL1: u256 = {};", dec(&atk_pi[4]));
     println!("const ATK_COMM0: u256 = {};", dec(&atk_pi[5]));
     println!("const ATK_COMM1: u256 = {};", dec(&atk_pi[6]));
-    println!("const WD_PROOF: vector<u8> = x\"{}\";", proof_hex(&wd_proof)?);
-    println!("const WD_ROOT: u256 = {}; // == post-deposit on-chain root", dec(&wd_pi[1]));
-    println!("const WD_PUBLIC_VALUE: u256 = {};", dec(&wd_pi[2]));
-    println!("const WD_NULL0: u256 = {};", dec(&wd_pi[3]));
-    println!("const WD_NULL1: u256 = {};", dec(&wd_pi[4]));
-    println!("const WD_COMM0: u256 = {};", dec(&wd_pi[5]));
-    println!("const WD_COMM1: u256 = {};", dec(&wd_pi[6]));
+    println!("// The three withdraw proofs share every field below EXCEPT the");
+    println!("// proof bytes: same note, same nullifiers, same commitments, same");
+    println!("// root. They differ only in the ExtData they are bound to.");
+    println!("const WD_ROOT: u256 = {}; // == post-deposit on-chain root", dec(&wd0_pi[1]));
+    println!("const WD_PUBLIC_VALUE: u256 = {};", dec(&wd0_pi[2]));
+    println!("const WD_NULL0: u256 = {};", dec(&wd0_pi[3]));
+    println!("const WD_NULL1: u256 = {};", dec(&wd0_pi[4]));
+    println!("const WD_COMM0: u256 = {};", dec(&wd0_pi[5]));
+    println!("const WD_COMM1: u256 = {};", dec(&wd0_pi[6]));
+    println!(
+        "const WD_NOFEE_PROOF: vector<u8> = x\"{}\";",
+        proof_hex(&wd0_proof)?
+    );
+    println!(
+        "const WD_FEE_CEILING_PROOF: vector<u8> = x\"{}\";",
+        proof_hex(&wd1_proof)?
+    );
+    println!(
+        "const WD_FEE_ADMIN_CAP_PROOF: vector<u8> = x\"{}\";",
+        proof_hex(&wd2_proof)?
+    );
     Ok(())
 }

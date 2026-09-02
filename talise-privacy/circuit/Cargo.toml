@@ -38,6 +38,9 @@ getrandom = { version = "0.2", features = ["js"] }
 rand = "0.8"
 num-bigint = "0.4"
 num-traits = "0.2"
+# `ext_data.rs` — SHA2-256 over the canonical ExtData preimage, mirroring Move's
+# `std::hash::sha2_256`. Already in the lockfile via ark-crypto-primitives.
+sha2 = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

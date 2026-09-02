@@ -27,74 +27,67 @@ impl<const N: usize> Path<N> {
         }
     }
 
-    /// Check if leaf belongs to tree with given root
+    /// Check if leaf belongs to tree with given root AT `index`.
+    ///
+    /// SECURITY: `index` is what decides the (left, right) orientation at every
+    /// level. It is NOT inferred from the path contents. See `calculate_root`.
     pub fn check_membership(
         &self,
         root_hash: &Fr,
         leaf: &Fr,
+        index: u64,
         hasher: &PoseidonOptimized,
     ) -> anyhow::Result<bool> {
         let root = self
-            .calculate_root(leaf, hasher)
+            .calculate_root(leaf, index, hasher)
             .context("Failed to calculate Merkle root during membership check")?;
         Ok(root == *root_hash)
     }
 
-    /// Calculate Merkle root from leaf and path
+    /// Calculate Merkle root from leaf, its `index`, and the path.
     ///
-    /// This matches PathVar::root_hash and Move's append_pair logic:
+    /// This matches `PathVar::root_hash` and Move's `append_pair` logic:
     /// - Level 0: path stores (leaf_left, leaf_right)
     /// - Levels 1 to N-1: path stores (left_sibling, right_sibling)
-    pub fn calculate_root(&self, leaf: &Fr, hasher: &PoseidonOptimized) -> anyhow::Result<Fr> {
+    ///
+    /// Bit `level` of `index` selects the orientation at that level: 0 means the
+    /// running hash is the LEFT child (sibling is `path[level].1`), 1 means it is
+    /// the RIGHT child (sibling is `path[level].0`).
+    ///
+    /// ── WHY THE INDEX IS AN ARGUMENT (soundness) ──────────────────────────────
+    /// The previous implementation inferred the orientation by testing
+    /// `previous_hash == path[level].0`, so the index was never an input and
+    /// therefore never constrained. Because `path_index` is hashed into the
+    /// nullifier, an unconstrained index let one note produce unlimited distinct
+    /// nullifiers — each with a valid Merkle proof — which drains the pool. The
+    /// index now drives the hashing order, so a wrong index yields a wrong root.
+    pub fn calculate_root(
+        &self,
+        leaf: &Fr,
+        index: u64,
+        hasher: &PoseidonOptimized,
+    ) -> anyhow::Result<Fr> {
+        if N < 64 && index >= (1u64 << N) {
+            return Err(anyhow!(
+                "Merkle index {index} exceeds tree capacity (>= 2^{N})"
+            ));
+        }
+
         let mut previous_hash = *leaf;
 
-        for (p_left_hash, p_right_hash) in self.path.iter() {
-            let previous_is_left = previous_hash == *p_left_hash;
+        for (level, (p_left_hash, p_right_hash)) in self.path.iter().enumerate() {
+            let previous_is_left = (index >> level) & 1 == 0;
 
-            let left_hash = if previous_is_left {
-                previous_hash
+            let (left_hash, right_hash) = if previous_is_left {
+                (previous_hash, *p_right_hash)
             } else {
-                *p_left_hash
-            };
-            let right_hash = if previous_is_left {
-                *p_right_hash
-            } else {
-                previous_hash
+                (*p_left_hash, previous_hash)
             };
 
             previous_hash = hasher.hash2(&left_hash, &right_hash);
         }
 
         Ok(previous_hash)
-    }
-
-    /// Get the index of a leaf in the tree
-    pub fn get_index(
-        &self,
-        root_hash: &Fr,
-        leaf: &Fr,
-        hasher: &PoseidonOptimized,
-    ) -> anyhow::Result<Fr> {
-        if !self.check_membership(root_hash, leaf, hasher)? {
-            return Err(anyhow!(
-                "Cannot get index: leaf is not a member of tree with given root"
-            ));
-        }
-
-        let is_left = *leaf == self.path[0].0;
-        let mut index = if is_left { Fr::ZERO } else { Fr::from(1u64) };
-
-        let mut prev = hasher.hash2(&self.path[0].0, &self.path[0].1);
-
-        for (level, (left_hash, right_hash)) in self.path.iter().enumerate().skip(1) {
-            if &prev != left_hash {
-                let bit_value = Fr::from(1u64 << level);
-                index += bit_value;
-            }
-            prev = hasher.hash2(left_hash, right_hash);
-        }
-
-        Ok(index)
     }
 }
 
@@ -404,7 +397,7 @@ impl<const N: usize> SparseMerkleTree<N> {
         let leaf = self.leaves[index];
         let hasher = PoseidonOptimized::new_t3();
 
-        path.check_membership(&self.root, &leaf, &hasher)
+        path.check_membership(&self.root, &leaf, index as u64, &hasher)
     }
 }
 
@@ -415,33 +408,51 @@ pub struct PathVar<const N: usize> {
 }
 
 impl<const N: usize> PathVar<N> {
-    /// Check membership in circuit
+    /// Check membership in circuit at the position given by `index_bits`.
+    ///
+    /// `index_bits` MUST be exactly `N` little-endian bits of the leaf's
+    /// `path_index`, and the caller MUST separately constrain that those bits are
+    /// the canonical decomposition of the `path_index` witness that feeds the
+    /// nullifier (see `circuit::generate_constraints`). Otherwise the index is
+    /// free again and the nullifier is not unique per note.
     pub fn check_membership(
         &self,
         root: &FpVar<Fr>,
         leaf: &FpVar<Fr>,
+        index_bits: &[Boolean<Fr>],
         hasher: &PoseidonOptimizedVar,
     ) -> Result<Boolean<Fr>, SynthesisError> {
-        let computed_root = self.root_hash(leaf, hasher)?;
+        let computed_root = self.root_hash(leaf, index_bits, hasher)?;
         root.is_eq(&computed_root)
     }
 
-    /// Calculate root hash in circuit
+    /// Calculate root hash in circuit, index-driven.
+    ///
+    /// Bit `level` selects the orientation: `false` => the running hash is the
+    /// LEFT child and the sibling is `path[level].1`; `true` => it is the RIGHT
+    /// child and the sibling is `path[level].0`. This mirrors
+    /// `Path::calculate_root` exactly.
     pub fn root_hash(
         &self,
         leaf: &FpVar<Fr>,
+        index_bits: &[Boolean<Fr>],
         hasher: &PoseidonOptimizedVar,
     ) -> Result<FpVar<Fr>, SynthesisError> {
         assert_eq!(self.path.len(), N);
+        assert_eq!(
+            index_bits.len(),
+            N,
+            "index_bits must carry exactly one bit per tree level"
+        );
         let mut previous_hash = leaf.clone();
 
-        for (p_left_hash, p_right_hash) in self.path.iter() {
-            let previous_is_left = previous_hash.is_eq(p_left_hash)?;
-
+        for (previous_is_right, (p_left_hash, p_right_hash)) in
+            index_bits.iter().zip(self.path.iter())
+        {
             let left_hash =
-                FpVar::conditionally_select(&previous_is_left, &previous_hash, p_left_hash)?;
+                FpVar::conditionally_select(previous_is_right, p_left_hash, &previous_hash)?;
             let right_hash =
-                FpVar::conditionally_select(&previous_is_left, p_right_hash, &previous_hash)?;
+                FpVar::conditionally_select(previous_is_right, &previous_hash, p_right_hash)?;
 
             previous_hash = hasher.hash2(&left_hash, &right_hash)?;
         }
@@ -513,19 +524,117 @@ mod tests {
         path.path[2] = (level1_hash, empty_hash_1);
         path.path[3] = (hasher.hash2(&level1_hash, &empty_hash_1), empty_hash_1);
 
-        let computed_root = path.calculate_root(&leaf, &hasher).unwrap();
+        // `leaf` sits at index 0 (left child at every level of this hand-built path).
+        let computed_root = path.calculate_root(&leaf, 0, &hasher).unwrap();
 
         let cs = ConstraintSystem::<Fr>::new_ref();
         let root_var = FpVar::new_input(cs.clone(), || Ok(computed_root)).unwrap();
         let leaf_var = FpVar::new_witness(cs.clone(), || Ok(leaf)).unwrap();
         let path_var = PathVar::new_witness(cs.clone(), || Ok(path)).unwrap();
         let hasher_var = PoseidonOptimizedVar::new_t3();
+        let index_bits = index_bits_witness(cs.clone(), 0, 4);
 
-        let circuit_root = path_var.root_hash(&leaf_var, &hasher_var).unwrap();
+        let circuit_root = path_var
+            .root_hash(&leaf_var, &index_bits, &hasher_var)
+            .unwrap();
         circuit_root.enforce_equal(&root_var).unwrap();
 
         assert!(cs.is_satisfied().unwrap());
         println!("✓ Path verification matches circuit");
+    }
+
+    /// Allocate `n` little-endian witness bits of `index`.
+    fn index_bits_witness(
+        cs: ark_relations::r1cs::ConstraintSystemRef<Fr>,
+        index: u64,
+        n: usize,
+    ) -> Vec<Boolean<Fr>> {
+        (0..n)
+            .map(|i| {
+                Boolean::new_witness(cs.clone(), || Ok((index >> i) & 1 == 1)).unwrap()
+            })
+            .collect()
+    }
+
+    /// REGRESSION (pool-drain): the same leaf + the same valid path must NOT
+    /// recompute the root under a DIFFERENT index. Before the index-driven
+    /// gadget, orientation was inferred from the path contents, so every index
+    /// verified — and since `path_index` is hashed into the nullifier, one note
+    /// could mint unlimited nullifiers.
+    #[test]
+    fn wrong_index_does_not_reproduce_the_root_native() {
+        let hasher = PoseidonOptimized::new_t3();
+        let empty_leaf = zero_value();
+
+        let leaf_pairs = vec![
+            (Fr::from(1u64), Fr::from(2u64)),
+            (Fr::from(3u64), Fr::from(4u64)),
+            (Fr::from(5u64), Fr::from(6u64)),
+            (Fr::from(7u64), Fr::from(8u64)),
+        ];
+        let tree = SparseMerkleTree::<4>::new(&leaf_pairs, &hasher, &empty_leaf).unwrap();
+        let root = tree.root();
+
+        for (index, leaf) in tree.leaves().iter().enumerate() {
+            let path = tree.generate_membership_proof(index).unwrap();
+            let index = index as u64;
+
+            // The TRUE index still verifies.
+            assert!(
+                path.check_membership(&root, leaf, index, &hasher).unwrap(),
+                "true index {index} must verify"
+            );
+
+            // Every OTHER index in the tree must fail.
+            for forged in 0u64..(1 << 4) {
+                if forged == index {
+                    continue;
+                }
+                assert!(
+                    !path.check_membership(&root, leaf, forged, &hasher).unwrap(),
+                    "forged index {forged} must NOT verify for leaf at {index}"
+                );
+            }
+        }
+    }
+
+    /// Same regression, in-circuit: a forged index bit-decomposition must leave
+    /// the constraint system unsatisfied.
+    #[test]
+    fn wrong_index_does_not_reproduce_the_root_in_circuit() {
+        let hasher = PoseidonOptimized::new_t3();
+        let empty_leaf = zero_value();
+
+        let leaf_pairs = vec![
+            (Fr::from(1u64), Fr::from(2u64)),
+            (Fr::from(3u64), Fr::from(4u64)),
+        ];
+        let tree = SparseMerkleTree::<4>::new(&leaf_pairs, &hasher, &empty_leaf).unwrap();
+        let root = tree.root();
+
+        let true_index = 2u64;
+        let path = tree.generate_membership_proof(true_index as usize).unwrap();
+        let leaf = tree.leaves()[true_index as usize];
+
+        for (index, expect_satisfied) in [(true_index, true), (0u64, false), (3u64, false)] {
+            let cs = ConstraintSystem::<Fr>::new_ref();
+            let root_var = FpVar::new_input(cs.clone(), || Ok(root)).unwrap();
+            let leaf_var = FpVar::new_witness(cs.clone(), || Ok(leaf)).unwrap();
+            let path_var = PathVar::new_witness(cs.clone(), || Ok(path)).unwrap();
+            let hasher_var = PoseidonOptimizedVar::new_t3();
+            let index_bits = index_bits_witness(cs.clone(), index, 4);
+
+            let computed = path_var
+                .root_hash(&leaf_var, &index_bits, &hasher_var)
+                .unwrap();
+            computed.enforce_equal(&root_var).unwrap();
+
+            assert_eq!(
+                cs.is_satisfied().unwrap(),
+                expect_satisfied,
+                "index {index}: expected satisfied == {expect_satisfied}"
+            );
+        }
     }
 
     #[test]
@@ -547,7 +656,7 @@ mod tests {
         let path = tree.generate_membership_proof(0).unwrap();
         let leaf = Fr::from(1u64);
 
-        assert!(path.check_membership(&root, &leaf, &hasher).unwrap());
+        assert!(path.check_membership(&root, &leaf, 0, &hasher).unwrap());
         println!("✓ Path verification successful");
     }
 
@@ -588,8 +697,9 @@ mod tests {
         let path_var = PathVar::new_witness(cs.clone(), || Ok(path)).unwrap();
         let hasher_var = PoseidonOptimizedVar::new_t3();
 
+        let index_bits = index_bits_witness(cs.clone(), 0, 4);
         let is_member = path_var
-            .check_membership(&root_var, &leaf_var, &hasher_var)
+            .check_membership(&root_var, &leaf_var, &index_bits, &hasher_var)
             .unwrap();
 
         assert!(is_member.value().unwrap());
@@ -649,14 +759,16 @@ mod tests {
 
         for (index, leaf) in tree.leaves().iter().enumerate() {
             let path = tree.generate_membership_proof(index).unwrap();
-            let recomputed_root = path.calculate_root(leaf, &hasher).unwrap();
+            let recomputed_root = path.calculate_root(leaf, index as u64, &hasher).unwrap();
 
             assert_eq!(
                 root, recomputed_root,
                 "Recomputed root mismatch for leaf index {}",
                 index
             );
-            assert!(path.check_membership(&root, leaf, &hasher).unwrap());
+            assert!(path
+                .check_membership(&root, leaf, index as u64, &hasher)
+                .unwrap());
         }
     }
 
@@ -746,7 +858,7 @@ mod tests {
         let path = tree.generate_membership_proof(index).unwrap();
         let leaf = tree.leaves()[index];
 
-        let native_root = path.calculate_root(&leaf, &hasher).unwrap();
+        let native_root = path.calculate_root(&leaf, index as u64, &hasher).unwrap();
         assert_eq!(native_root, root);
 
         let root_var = FpVar::new_input(cs.clone(), || Ok(root)).unwrap();
@@ -754,7 +866,10 @@ mod tests {
         let path_var = PathVar::new_witness(cs.clone(), || Ok(path)).unwrap();
         let hasher_var = PoseidonOptimizedVar::new_t3();
 
-        let computed_root_var = path_var.root_hash(&leaf_var, &hasher_var).unwrap();
+        let index_bits = index_bits_witness(cs.clone(), index as u64, 4);
+        let computed_root_var = path_var
+            .root_hash(&leaf_var, &index_bits, &hasher_var)
+            .unwrap();
         computed_root_var.enforce_equal(&root_var).unwrap();
 
         assert!(cs.is_satisfied().unwrap());

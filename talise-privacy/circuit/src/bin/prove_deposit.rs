@@ -5,13 +5,23 @@
 //! prints the Sui-format artifacts that `talise_privacy::shielded_pool::transact`
 //! will ACCEPT against the matching VK (keys/vk_sui.hex == constants.move).
 //!
+//! THE PROOF IS BOUND TO ITS ExtData. Public input [0] is
+//! `context = Poseidon2(pool_field, ext_data_hash)`, so the ExtData the PTB
+//! submits must be EXACTLY the one given here or `groth16::verify` rejects. The
+//! deposit leg is `value = --amount`, `value_sign = true` (value flows INTO the
+//! pool); the relayer/fee/ciphertext fields come from the flags below. Note that
+//! `ext_data::assert_recipient` requires `recipient == @0x0` on a deposit leg, so
+//! `--recipient` is normally omitted here.
+//!
 //! Usage:
 //!   cargo run --bin prove_deposit -- --pool 0x1 --root 0 --amount 1000
 //!   cargo run --bin prove_deposit -- --pool 0x<addr> --root <u256dec> --amount <u64> \
-//!       [--split <out0>,<out1>]
+//!       [--split <out0>,<out1>] \
+//!       [--recipient 0x<addr>] [--relayer 0x<addr>] [--relayer-fee <u64>] \
+//!       [--enc0 <hex>] [--enc1 <hex>]
 //!
 //! Public input order (must match circuit allocation + proof.move):
-//!   [pool, root, public_value, null0, null1, comm0, comm1, hashed_secret]
+//!   [context, root, public_value, null0, null1, comm0, comm1, hashed_secret]
 
 use ark_bn254::Bn254;
 use ark_crypto_primitives::snark::SNARK;
@@ -19,6 +29,7 @@ use ark_ff::PrimeField;
 use ark_groth16::{prepare_verifying_key, Groth16};
 
 use std::path::Path;
+use talise_privacy_circuit::ext_data;
 use talise_privacy_circuit::prover::{
     build_deposit_circuit_for_pool, load_keys, pool_address_to_field, proof_hex,
     public_inputs_hex, u256_decimal_to_field, vk_hex,
@@ -30,6 +41,12 @@ struct Args {
     amount: u64,
     split: Option<(u64, u64)>,
     keys_dir: String,
+    // ── ExtData (committed into public input [0]) ──
+    recipient: Option<String>,
+    relayer: Option<String>,
+    relayer_fee: u64,
+    enc0: Option<String>,
+    enc1: Option<String>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -38,6 +55,11 @@ fn parse_args() -> anyhow::Result<Args> {
     let mut amount = None;
     let mut split = None;
     let mut keys_dir = "keys".to_string();
+    let mut recipient = None;
+    let mut relayer = None;
+    let mut relayer_fee = 0u64;
+    let mut enc0 = None;
+    let mut enc1 = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -61,9 +83,20 @@ fn parse_args() -> anyhow::Result<Args> {
             "--keys-dir" => {
                 keys_dir = it.next().ok_or_else(|| anyhow::anyhow!("--keys-dir needs a value"))?
             }
+            "--recipient" => recipient = it.next(),
+            "--relayer" => relayer = it.next(),
+            "--relayer-fee" => {
+                relayer_fee = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--relayer-fee needs a value"))?
+                    .parse::<u64>()?
+            }
+            "--enc0" => enc0 = it.next(),
+            "--enc1" => enc1 = it.next(),
             "-h" | "--help" => {
                 println!(
-                    "Usage: prove_deposit --pool <0xADDR> --root <u256dec> --amount <u64> [--split <a>,<b>] [--keys-dir <dir>]"
+                    "Usage: prove_deposit --pool <0xADDR> --root <u256dec> --amount <u64> [--split <a>,<b>] [--keys-dir <dir>] \
+                     [--recipient <0xADDR>] [--relayer <0xADDR>] [--relayer-fee <u64>] [--enc0 <hex>] [--enc1 <hex>]"
                 );
                 std::process::exit(0);
             }
@@ -77,6 +110,11 @@ fn parse_args() -> anyhow::Result<Args> {
         amount: amount.ok_or_else(|| anyhow::anyhow!("--amount is required"))?,
         split,
         keys_dir,
+        recipient,
+        relayer,
+        relayer_fee,
+        enc0,
+        enc1,
     })
 }
 
@@ -97,12 +135,26 @@ fn main() -> anyhow::Result<()> {
     // Public input [1]: root u256 decimal -> mod r.
     let root = u256_decimal_to_field(&args.root)?;
 
+    // THE ExtData THE PROOF IS BOUND TO. A deposit moves `amount` INTO the pool,
+    // so `value = amount` and `value_sign = true`; everything else is operator
+    // input. The PTB MUST submit this exact ExtData or public input [0]
+    // (`Poseidon2(pool, ext_data_hash)`) will not match and verify fails.
+    let ext = ext_data::from_cli(
+        args.recipient.as_deref(),
+        args.amount,
+        true, // deposit: value flows INTO the pool
+        args.relayer.as_deref(),
+        args.relayer_fee,
+        args.enc0.as_deref(),
+        args.enc1.as_deref(),
+    )?;
+
     // Load PERSISTED dev keys (stable VK).
     let (pk, vk) = load_keys(Path::new(&args.keys_dir))?;
 
     // Build pool-bound deposit witness.
     let (circuit, notes) =
-        build_deposit_circuit_for_pool(vortex, root, args.amount, out0, out1)?;
+        build_deposit_circuit_for_pool(vortex, &ext, root, args.amount, out0, out1)?;
 
     // Prove with real OS entropy.
     let public_inputs = circuit.get_public_inputs();
@@ -130,10 +182,18 @@ fn main() -> anyhow::Result<()> {
     println!("  pool     = {}", args.pool);
     println!("  root     = {} (decimal u256)", args.root);
     println!("  amount   = {}", args.amount);
-    println!("  split    = {out0} + {out1}\n");
+    println!("  split    = {out0} + {out1}");
+    println!("\next_data (the PTB MUST submit EXACTLY this — the proof is bound to it):");
+    println!("  recipient   = 0x{}", hex::encode(ext.recipient));
+    println!("  value       = {} (value_sign = true / deposit)", ext.value);
+    println!("  relayer     = 0x{}", hex::encode(ext.relayer));
+    println!("  relayer_fee = {}", ext.relayer_fee);
+    println!("  enc0        = 0x{}", hex::encode(&ext.encrypted_output0));
+    println!("  enc1        = 0x{}", hex::encode(&ext.encrypted_output1));
+    println!("  ext_data_hash = {}\n", ext.hash().into_bigint());
 
     let labels = [
-        "pool/vortex",
+        "context",
         "root",
         "public_value",
         "null0",
@@ -142,7 +202,8 @@ fn main() -> anyhow::Result<()> {
         "comm1",
         "hashed_secret",
     ];
-    println!("public_inputs (decimal, order [pool,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+    println!("public_inputs (decimal, order [context,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+    println!("  (context = Poseidon2(pool_field, ext_data_hash) — NOT the bare pool field)");
     for (l, fe) in labels.iter().zip(public_inputs.iter()) {
         println!("  {l:>14} = {}", fe.into_bigint());
     }

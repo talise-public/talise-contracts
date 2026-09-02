@@ -11,6 +11,10 @@
 
 pub mod circuit;
 pub mod constants;
+/// The cleartext-transaction commitment (`ext_data_hash`) that binds a proof to
+/// ONE recipient / relayer / fee. Must stay byte-identical to
+/// `sources/ext_data.move`.
+pub mod ext_data;
 pub mod merkle_tree;
 pub mod poseidon_opt;
 pub mod prover;

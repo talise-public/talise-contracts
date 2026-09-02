@@ -24,7 +24,14 @@ module talise::vault;
 use sui::{bag::{Self, Bag}, balance::{Self, Balance}, clock::Clock, coin::{Self, Coin}, event, transfer::{Self, Receiving}};
 use std::{type_name, string::String};
 
-use talise::auto_swap::{Self, AutoSwapRegistry, AutoSwapCap, AutoSwapRegistryV2, AutoSwapCapV2};
+use talise::auto_swap::{
+    Self,
+    AutoSwapRegistry,
+    AutoSwapCap,
+    AutoSwapRegistryV2,
+    AutoSwapCapV2,
+    AutoSwapCapV3,
+};
 
 // ───────────────────────────────────────────────────────────────────
 // Errors
@@ -34,6 +41,11 @@ const EInsufficientBalance: u64 = 201;
 const EZeroAmount: u64 = 202;
 const ETypeNotHeld: u64 = 203;
 const EWrongVault: u64 = 204;
+
+// v8 codes. APPEND-ONLY — shipped clients map 200-204 by number.
+const EZeroSwapOutput: u64 = 205;
+const EZeroRecipient: u64 = 206;
+const EWrongRegistry: u64 = 207;
 
 // ───────────────────────────────────────────────────────────────────
 // Objects
@@ -342,12 +354,18 @@ public fun withdraw<T>(
 }
 
 /// Convenience: withdraw + transfer in one entry call.
+///
+/// `@0x0` is rejected: nothing can ever sign for it, so a coin sent there is
+/// destroyed with no event saying so. A typo or a truncated address field in
+/// a client is the realistic way this happens.
 public fun withdraw_and_send<T>(
     vault: &mut TaliseVault,
     amount: u64,
     recipient: address,
     ctx: &mut TxContext,
 ) {
+    assert!(recipient != @0x0, EZeroRecipient);
+
     let coin = withdraw<T>(vault, amount, ctx);
     transfer::public_transfer(coin, recipient);
 }
@@ -422,17 +440,20 @@ public fun auto_swap_deposit<Dest>(
     let SwapTicket { vault_id, from_type, from_amount } = ticket;
     assert!(vault_id == object::id(vault), EWrongVault);
 
+    // The ticket is the ONLY thing forcing the worker to give the extracted
+    // funds back. Accepting a zero-value output defeated that entirely: the
+    // worker could sell the source coin, keep the proceeds, and close the
+    // potato with `balance::zero()`. A swap that returns nothing is not a
+    // swap, so refuse it rather than book it as one.
     let to_amount = balance::value(&output);
-    if (to_amount > 0) {
-        let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
-        if (vault.balances.contains(key)) {
-            let held: &mut Balance<Dest> = vault.balances.borrow_mut(key);
-            balance::join(held, output);
-        } else {
-            vault.balances.add(key, output);
-        };
+    assert!(to_amount > 0, EZeroSwapOutput);
+
+    let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
+    if (vault.balances.contains(key)) {
+        let held: &mut Balance<Dest> = vault.balances.borrow_mut(key);
+        balance::join(held, output);
     } else {
-        balance::destroy_zero(output);
+        vault.balances.add(key, output);
     };
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
@@ -440,7 +461,7 @@ public fun auto_swap_deposit<Dest>(
     event::emit(VaultAutoSwapped {
         vault_id: object::id(vault),
         from_type,
-        to_type: type_name::with_defining_ids<Dest>().into_string().into_bytes(),
+        to_type: key,
         from_amount,
         to_amount,
         ts_ms: clock.timestamp_ms(),
@@ -474,7 +495,12 @@ public fun auto_swap_deposit_to_owner<Dest>(
     let SwapTicket { vault_id, from_type, from_amount } = ticket;
     assert!(vault_id == object::id(vault), EWrongVault);
 
+    // See `auto_swap_deposit`: a zero-value output is the hole through
+    // which the extracted source balance walks. Checked on the OUTPUT,
+    // not on `total` — a stale bag balance flushed by this call would
+    // otherwise disguise a swap that produced nothing.
     let to_amount = balance::value(&output);
+    assert!(to_amount > 0, EZeroSwapOutput);
 
     // Combine swap output with any stale Balance<Dest> in the bag so
     // pre-v4 leftovers flush out automatically. `bag::remove` returns
@@ -486,21 +512,16 @@ public fun auto_swap_deposit_to_owner<Dest>(
         balance::join(&mut total, stale);
     };
 
-    if (balance::value(&total) > 0) {
-        let coin_out = coin::from_balance(total, ctx);
-        // owner is whoever the user authenticated as when they created
-        // the vault — the canonical "their wallet" address.
-        transfer::public_transfer(coin_out, vault.owner);
-    } else {
-        balance::destroy_zero(total);
-    };
+    // owner is whoever the user authenticated as when they created the
+    // vault — the canonical "their wallet" address.
+    transfer::public_transfer(coin::from_balance(total, ctx), vault.owner);
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
     event::emit(VaultAutoSwapped {
         vault_id: object::id(vault),
         from_type,
-        to_type: type_name::with_defining_ids<Dest>().into_string().into_bytes(),
+        to_type: key,
         from_amount,
         to_amount,
         ts_ms: clock.timestamp_ms(),
@@ -565,17 +586,17 @@ public fun auto_swap_deposit_v2<Dest>(
     let SwapTicket { vault_id, from_type, from_amount } = ticket;
     assert!(vault_id == object::id(vault), EWrongVault);
 
+    // See `auto_swap_deposit`: closing the ticket with `balance::zero()`
+    // let the extracted source funds walk.
     let to_amount = balance::value(&output);
-    if (to_amount > 0) {
-        let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
-        if (vault.balances.contains(key)) {
-            let held: &mut Balance<Dest> = vault.balances.borrow_mut(key);
-            balance::join(held, output);
-        } else {
-            vault.balances.add(key, output);
-        };
+    assert!(to_amount > 0, EZeroSwapOutput);
+
+    let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
+    if (vault.balances.contains(key)) {
+        let held: &mut Balance<Dest> = vault.balances.borrow_mut(key);
+        balance::join(held, output);
     } else {
-        balance::destroy_zero(output);
+        vault.balances.add(key, output);
     };
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
@@ -583,7 +604,7 @@ public fun auto_swap_deposit_v2<Dest>(
     event::emit(VaultAutoSwapped {
         vault_id: object::id(vault),
         from_type,
-        to_type: type_name::with_defining_ids<Dest>().into_string().into_bytes(),
+        to_type: key,
         from_amount,
         to_amount,
         ts_ms: clock.timestamp_ms(),
@@ -606,7 +627,10 @@ public fun auto_swap_deposit_to_owner_v2<Dest>(
     let SwapTicket { vault_id, from_type, from_amount } = ticket;
     assert!(vault_id == object::id(vault), EWrongVault);
 
+    // Checked on the OUTPUT, not on `total`: a stale bag balance would
+    // otherwise mask a swap that produced nothing. See `auto_swap_deposit`.
     let to_amount = balance::value(&output);
+    assert!(to_amount > 0, EZeroSwapOutput);
 
     let mut total: Balance<Dest> = output;
     let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
@@ -615,19 +639,14 @@ public fun auto_swap_deposit_to_owner_v2<Dest>(
         balance::join(&mut total, stale);
     };
 
-    if (balance::value(&total) > 0) {
-        let coin_out = coin::from_balance(total, ctx);
-        transfer::public_transfer(coin_out, vault.owner);
-    } else {
-        balance::destroy_zero(total);
-    };
+    transfer::public_transfer(coin::from_balance(total, ctx), vault.owner);
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
     event::emit(VaultAutoSwapped {
         vault_id: object::id(vault),
         from_type,
-        to_type: type_name::with_defining_ids<Dest>().into_string().into_bytes(),
+        to_type: key,
         from_amount,
         to_amount,
         ts_ms: clock.timestamp_ms(),
@@ -655,6 +674,179 @@ public fun enable_auto_swap_v2<T>(
         clock,
         ctx,
     );
+    transfer::public_share_object(cap);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// v8: extract + deposit variants bound to ONE registry
+//
+// `SwapTicket` records only the vault, so the four v1/v2 sinks accept any
+// ticket for that vault regardless of which registry authorized the extract.
+// `SwapTicketV2` records the registry too and is a DISTINCT type with no
+// abilities, so the type checker — not a runtime assert — makes it impossible
+// to open a swap under `validate_for_swap_v3` and close it through a v1 or v2
+// sink that never heard of the registry binding.
+// ═══════════════════════════════════════════════════════════════════
+
+/// Hot potato for the v3 swap path. Same discipline as `SwapTicket` (no
+/// abilities: the PTB cannot end while one is outstanding) plus the registry
+/// that authorized the extraction.
+public struct SwapTicketV2 {
+    /// The registry whose worker authorized this extraction. The v3 sinks
+    /// assert the registry they are handed is the same one.
+    registry_id: ID,
+    /// The vault the ticket was issued against.
+    vault_id: ID,
+    /// Source-type name captured at extract time, threaded to the deposit
+    /// event so the indexer needs no extra RPC.
+    from_type: vector<u8>,
+    /// Source amount extracted, in source-coin decimals.
+    from_amount: u64,
+}
+
+/// v8 variant of `auto_swap_extract`. Requires an `AutoSwapCapV3<Source>`,
+/// which names the registry it trusts, so a caller-supplied registry can no
+/// longer stand in as the authority.
+public fun auto_swap_extract_v3<Source>(
+    vault: &mut TaliseVault,
+    registry: &mut AutoSwapRegistryV2,
+    cap: &mut AutoSwapCapV3<Source>,
+    amount: u64,
+    clock: &Clock,
+    ctx: &TxContext,
+): (Balance<Source>, SwapTicketV2) {
+    assert!(auto_swap::cap_v3_vault(cap) == object::id(vault), EWrongVault);
+    assert!(amount > 0, EZeroAmount);
+
+    auto_swap::validate_for_swap_v3<Source>(registry, cap, amount, clock, ctx);
+
+    let key = type_name::with_defining_ids<Source>().into_string().into_bytes();
+    assert!(vault.balances.contains(key), ETypeNotHeld);
+    let held: &mut Balance<Source> = vault.balances.borrow_mut(key);
+    assert!(balance::value(held) >= amount, EInsufficientBalance);
+    let extracted = balance::split(held, amount);
+
+    if (balance::value(held) == 0) {
+        let empty: Balance<Source> = vault.balances.remove(key);
+        balance::destroy_zero(empty);
+    };
+
+    let ticket = SwapTicketV2 {
+        registry_id: object::id(registry),
+        vault_id: object::id(vault),
+        from_type: key,
+        from_amount: amount,
+    };
+
+    (extracted, ticket)
+}
+
+/// v8 variant of `auto_swap_deposit_v2`. Consumes a `SwapTicketV2` and
+/// re-checks all three identities the swap was opened under: registry, vault,
+/// and a non-zero output.
+public fun auto_swap_deposit_v3<Dest>(
+    vault: &mut TaliseVault,
+    registry: &AutoSwapRegistryV2,
+    output: Balance<Dest>,
+    ticket: SwapTicketV2,
+    clock: &Clock,
+) {
+    auto_swap::assert_dest_allowed<Dest>(registry);
+
+    let SwapTicketV2 { registry_id, vault_id, from_type, from_amount } = ticket;
+    assert!(registry_id == object::id(registry), EWrongRegistry);
+    assert!(vault_id == object::id(vault), EWrongVault);
+
+    let to_amount = balance::value(&output);
+    assert!(to_amount > 0, EZeroSwapOutput);
+
+    let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
+    if (vault.balances.contains(key)) {
+        let held: &mut Balance<Dest> = vault.balances.borrow_mut(key);
+        balance::join(held, output);
+    } else {
+        vault.balances.add(key, output);
+    };
+
+    vault.auto_swaps_total = vault.auto_swaps_total + 1;
+
+    event::emit(VaultAutoSwapped {
+        vault_id: object::id(vault),
+        from_type,
+        to_type: key,
+        from_amount,
+        to_amount,
+        ts_ms: clock.timestamp_ms(),
+    });
+}
+
+/// v8 variant of `auto_swap_deposit_to_owner_v2`. Routes the output (plus any
+/// stale bag balance of the same type) to `vault.owner`.
+public fun auto_swap_deposit_to_owner_v3<Dest>(
+    vault: &mut TaliseVault,
+    registry: &AutoSwapRegistryV2,
+    output: Balance<Dest>,
+    ticket: SwapTicketV2,
+    clock: &Clock,
+    ctx: &mut TxContext,
+) {
+    auto_swap::assert_dest_allowed<Dest>(registry);
+
+    let SwapTicketV2 { registry_id, vault_id, from_type, from_amount } = ticket;
+    assert!(registry_id == object::id(registry), EWrongRegistry);
+    assert!(vault_id == object::id(vault), EWrongVault);
+
+    let to_amount = balance::value(&output);
+    assert!(to_amount > 0, EZeroSwapOutput);
+
+    let mut total: Balance<Dest> = output;
+    let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
+    if (vault.balances.contains(key)) {
+        let stale: Balance<Dest> = vault.balances.remove(key);
+        balance::join(&mut total, stale);
+    };
+
+    transfer::public_transfer(coin::from_balance(total, ctx), vault.owner);
+
+    vault.auto_swaps_total = vault.auto_swaps_total + 1;
+
+    event::emit(VaultAutoSwapped {
+        vault_id: object::id(vault),
+        from_type,
+        to_type: key,
+        from_amount,
+        to_amount,
+        ts_ms: clock.timestamp_ms(),
+    });
+}
+
+/// v8 cap-enable. Takes the registry by reference purely to bind its ID into
+/// the cap — the user is choosing, once and irrevocably, which operator
+/// registry may drive this cap. Existing `AutoSwapCapV2`s cannot be converted
+/// (their layout is frozen); a user migrating must mint here and then retire
+/// the old cap with `auto_swap::pause_v2` or `auto_swap::update_bounds_v2`.
+public fun enable_auto_swap_v3<T>(
+    vault: &TaliseVault,
+    registry: &AutoSwapRegistryV2,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    clock: &Clock,
+    ctx: &mut TxContext,
+) {
+    assert!(ctx.sender() == vault.owner, ENotOwner);
+
+    let cap = auto_swap::new_cap_v3<T>(
+        registry,
+        object::id(vault),
+        vault.owner,
+        max_per_swap,
+        max_per_day,
+        expires_at_ms,
+        clock,
+        ctx,
+    );
+
     transfer::public_share_object(cap);
 }
 

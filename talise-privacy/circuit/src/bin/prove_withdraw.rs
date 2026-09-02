@@ -18,6 +18,20 @@
 //!
 //! All note/leaf/pool/root values are HARDCODED below — this is a one-shot for
 //! the live note, not a CLI.
+//!
+//! THE ONE EXCEPTION IS THE ExtData, AND IT MUST BE. Public input [0] is now
+//! `context = Poseidon2(pool_field, ext_data_hash)`, so the proof is bound to
+//! exactly one recipient / relayer / fee / ciphertext pair — hardcoding those
+//! would emit a proof that only ever verifies for one destination. They come
+//! from the flags below and the PTB must submit EXACTLY that ExtData. This is a
+//! WITHDRAW leg, so `value = NOTE0_AMOUNT` and `value_sign = false`;
+//! `ext_data::assert_recipient` requires a NON-ZERO `--recipient` there or the
+//! on-chain call aborts.
+//!
+//! Usage:
+//!   cargo run --release --bin prove_withdraw -- \
+//!       --recipient 0x<addr> \
+//!       [--relayer 0x<addr>] [--relayer-fee <u64>] [--enc0 <hex>] [--enc1 <hex>]
 
 use ark_bn254::{Bn254, Fr};
 use ark_crypto_primitives::snark::SNARK;
@@ -29,6 +43,7 @@ use std::str::FromStr;
 
 use talise_privacy_circuit::circuit::TransactionCircuit;
 use talise_privacy_circuit::constants::{MERKLE_TREE_LEVEL, ZERO_VALUE};
+use talise_privacy_circuit::ext_data;
 use talise_privacy_circuit::merkle_tree::{Path, SparseMerkleTree};
 use talise_privacy_circuit::poseidon_opt::{hash1, hash3, hash4, PoseidonOptimized};
 use talise_privacy_circuit::prover::{
@@ -64,7 +79,53 @@ fn fr_dec(s: &str) -> Fr {
     Fr::from(BigUint::from_str(s).expect("decimal field element"))
 }
 
+/// The ExtData half of the transaction — the ONLY thing this one-shot takes from
+/// the operator, because it is what the proof now binds the destination and the
+/// relayer terms to.
+struct Args {
+    recipient: Option<String>,
+    relayer: Option<String>,
+    relayer_fee: u64,
+    enc0: Option<String>,
+    enc1: Option<String>,
+}
+
+fn parse_args() -> anyhow::Result<Args> {
+    let mut recipient = None;
+    let mut relayer = None;
+    let mut relayer_fee = 0u64;
+    let mut enc0 = None;
+    let mut enc1 = None;
+
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--recipient" => recipient = it.next(),
+            "--relayer" => relayer = it.next(),
+            "--relayer-fee" => {
+                relayer_fee = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--relayer-fee needs a value"))?
+                    .parse::<u64>()?
+            }
+            "--enc0" => enc0 = it.next(),
+            "--enc1" => enc1 = it.next(),
+            "-h" | "--help" => {
+                println!(
+                    "Usage: prove_withdraw --recipient <0xADDR> [--relayer <0xADDR>] \
+                     [--relayer-fee <u64>] [--enc0 <hex>] [--enc1 <hex>]"
+                );
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("unknown arg: {other}"),
+        }
+    }
+
+    Ok(Args { recipient, relayer, relayer_fee, enc0, enc1 })
+}
+
 fn main() -> anyhow::Result<()> {
+    let args = parse_args()?;
     let hasher = PoseidonOptimized::new_t3();
     let empty_leaf = fr_dec(ZERO_VALUE);
 
@@ -118,10 +179,13 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Membership proof (the (left,right) path) for leaf_index 0.
+    // Membership proof for leaf_index 0. The index DRIVES the (left,right)
+    // orientation at every level, so it is the same 0 passed to
+    // generate_membership_proof and the same value `in0_path_index` feeds into
+    // null0 below.
     let note0_path: Path<MERKLE_TREE_LEVEL> = tree.generate_membership_proof(0)?;
     // Native cross-check: this path recomputes the same root from note0.commitment.
-    let path_root = note0_path.calculate_root(&note0_commitment, &hasher)?;
+    let path_root = note0_path.calculate_root(&note0_commitment, 0, &hasher)?;
     assert_eq!(
         path_root, expected_root,
         "membership path for leaf 0 does not recompute the on-chain root"
@@ -209,8 +273,22 @@ fn main() -> anyhow::Result<()> {
 
     let merkle_paths: [Path<MERKLE_TREE_LEVEL>; 2] = [note0_path, Path::empty()];
 
+    // THE ExtData THE PROOF IS BOUND TO. Full withdraw of note0, so
+    // `value = NOTE0_AMOUNT` and `value_sign = false` (value flows OUT of the
+    // pool) — exactly the magnitude `public_amount` field-negates above.
+    let ext = ext_data::from_cli(
+        args.recipient.as_deref(),
+        NOTE0_AMOUNT,
+        false, // withdraw
+        args.relayer.as_deref(),
+        args.relayer_fee,
+        args.enc0.as_deref(),
+        args.enc1.as_deref(),
+    )?;
+
     let circuit = TransactionCircuit::new(
         vortex,
+        ext.hash(),
         expected_root,
         public_amount,
         null0,
@@ -257,7 +335,7 @@ fn main() -> anyhow::Result<()> {
     let vk_h = vk_hex(&vk)?;
 
     let labels = [
-        "pool/vortex",
+        "context",
         "root",
         "public_value",
         "null0",
@@ -268,7 +346,17 @@ fn main() -> anyhow::Result<()> {
     ];
 
     println!("\nSTEP 4: Sui-format artifacts (decimal + hex)\n");
-    println!("public inputs (order [pool,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+    println!("ext_data (the PTB MUST submit EXACTLY this — the proof is bound to it):");
+    println!("  recipient   = 0x{}", hex::encode(ext.recipient));
+    println!("  value       = {NOTE0_AMOUNT} (value_sign = false / withdraw)");
+    println!("  relayer     = 0x{}", hex::encode(ext.relayer));
+    println!("  relayer_fee = {}", ext.relayer_fee);
+    println!("  enc0        = 0x{}", hex::encode(&ext.encrypted_output0));
+    println!("  enc1        = 0x{}", hex::encode(&ext.encrypted_output1));
+    println!("  ext_data_hash = {}\n", ext.hash().into_bigint());
+
+    println!("public inputs (order [context,root,public_value,null0,null1,comm0,comm1,hashed_secret]):");
+    println!("  (context = Poseidon2(pool_field, ext_data_hash) — NOT the bare pool field)");
     for (l, fe) in labels.iter().zip(public_inputs.iter()) {
         println!("  {l:>14} = {}", fe.into_bigint());
     }

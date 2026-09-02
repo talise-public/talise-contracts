@@ -7,7 +7,7 @@ use ark_bn254::Fr;
 use ark_ff::AdditiveGroup;
 use ark_r1cs_std::{
     fields::fp::FpVar,
-    prelude::{AllocVar, Boolean, EqGadget, FieldVar},
+    prelude::{AllocVar, Boolean, EqGadget, FieldVar, ToBitsGadget},
 };
 
 use ark_relations::{
@@ -45,11 +45,21 @@ use std::ops::Not;
 /// - Nullifier: `Poseidon3(commitment, path_index, signature)`
 /// - Signature: `Poseidon3(privkey, commitment, path_index)`
 /// - Public key: `Poseidon1(privkey)`
+/// - Context (public input 0): `Poseidon2(vortex, ext_data_hash)`
 #[derive(Debug, Clone)]
 pub struct TransactionCircuit {
     // Public inputs (must match order expected by Move contract verification)
     // Individual fields to match how they're allocated in generate_constraints()
-    pub vortex: Fr,
+    /// Public input 0 — `Poseidon2(vortex, ext_data_hash)`.
+    ///
+    /// This slot used to carry the bare pool address. It now ALSO carries the
+    /// commitment to the cleartext transaction data, because `sui::groth16`
+    /// refuses more than 8 public inputs (`MaxPublicInputs = 8`) and all 8 were
+    /// already spoken for. `sources/proof.move::make_public_inputs` recomputes
+    /// this same Poseidon2 on chain from the pool's own address and the ExtData
+    /// the transaction actually carries, so a proof cannot be re-pointed at a
+    /// different recipient, relayer or fee. See `crate::ext_data`.
+    pub context: Fr,
     pub root: Fr,
     pub public_amount: Fr,
     pub input_nullifier_0: Fr,
@@ -57,6 +67,15 @@ pub struct TransactionCircuit {
     pub output_commitment_0: Fr,
     pub output_commitment_1: Fr,
     pub hashed_account_secret: Fr,
+
+    // Private inputs - context pre-image
+    /// The pool field element. Still the domain separator hashed into every
+    /// commitment and nullifier; now a WITNESS, bound to the chain through
+    /// `context`.
+    pub vortex: Fr,
+    /// `sha2_256(ExtData preimage) mod r`. Bound to the chain through `context`;
+    /// carries no further in-circuit structure by design (see `crate::ext_data`).
+    pub ext_data_hash: Fr,
 
     // Private inputs - Input UTXOs
     pub account_secret: Fr,
@@ -77,7 +96,7 @@ impl TransactionCircuit {
     /// Used for setup phase and testing.
     pub fn empty() -> Self {
         Self {
-            vortex: Fr::ZERO,
+            context: Fr::ZERO,
             root: Fr::ZERO,
             public_amount: Fr::ZERO,
             input_nullifier_0: Fr::ZERO,
@@ -85,6 +104,9 @@ impl TransactionCircuit {
             output_commitment_0: Fr::ZERO,
             output_commitment_1: Fr::ZERO,
             hashed_account_secret: Fr::ZERO,
+
+            vortex: Fr::ZERO,
+            ext_data_hash: Fr::ZERO,
 
             account_secret: Fr::ZERO,
             in_private_keys: [Fr::ZERO; N_INS],
@@ -101,12 +123,19 @@ impl TransactionCircuit {
 
     /// Creates a new circuit with validation.
     ///
+    /// `context` (public input 0) is DERIVED here as `Poseidon2(vortex,
+    /// ext_data_hash)` rather than accepted from the caller, so there is exactly
+    /// one place that decides how the pool binding and the ExtData commitment are
+    /// combined, and a caller cannot accidentally pass a `context` that the
+    /// circuit's own constraint would then reject at proving time.
+    ///
     /// # Errors
     /// Returns error if:
     /// - Path indices exceed tree capacity (>= 2^LEVEL)
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         vortex: Fr,
+        ext_data_hash: Fr,
         root: Fr,
         public_amount: Fr,
         input_nullifier_0: Fr,
@@ -124,7 +153,9 @@ impl TransactionCircuit {
         out_amounts: [Fr; N_OUTS],
         out_blindings: [Fr; N_OUTS],
     ) -> anyhow::Result<Self> {
-        // Validate path indices fit in tree
+        // Validate path indices fit in tree. The circuit ALSO enforces this (bits
+        // at and above MERKLE_TREE_LEVEL must be zero) — this is the friendly
+        // early error, not the security boundary.
         let max_index = Fr::from(1u128 << MERKLE_TREE_LEVEL);
         for (i, idx) in in_path_indices.iter().enumerate() {
             if *idx >= max_index {
@@ -136,8 +167,12 @@ impl TransactionCircuit {
             }
         }
 
+        let context = crate::poseidon_opt::hash2(&vortex, &ext_data_hash);
+
         Ok(Self {
+            context,
             vortex,
+            ext_data_hash,
             root,
             public_amount,
             input_nullifier_0,
@@ -163,7 +198,7 @@ impl TransactionCircuit {
     /// `generate_constraints()` to ensure correct proof generation and verification.
     ///
     /// # Order
-    /// 1. vortex
+    /// 1. context == Poseidon2(vortex, ext_data_hash)
     /// 2. root
     /// 3. public_amount
     /// 4. input_nullifier_0
@@ -177,7 +212,7 @@ impl TransactionCircuit {
     /// extracts them from the constraint system in the same order. The values should match exactly.
     pub fn get_public_inputs(&self) -> Vec<Fr> {
         vec![
-            self.vortex,
+            self.context,
             self.root,
             self.public_amount,
             self.input_nullifier_0,
@@ -214,7 +249,7 @@ impl ConstraintSynthesizer<Fr> for TransactionCircuit {
         // Order must match Move contract's verification expectations
         // Note: In Move, these are serialized as individual elements, not vectors
         // ============================================
-        let vortex = FpVar::new_input(ns!(cs, "vortex"), || Ok(self.vortex))?;
+        let context = FpVar::new_input(ns!(cs, "context"), || Ok(self.context))?;
 
         let root = FpVar::new_input(ns!(cs, "root"), || Ok(self.root))?;
 
@@ -245,6 +280,11 @@ impl ConstraintSynthesizer<Fr> for TransactionCircuit {
         // ============================================
         // ALLOCATE PRIVATE WITNESS INPUTS
         // ============================================
+        let vortex = FpVar::new_witness(ns!(cs, "vortex"), || Ok(self.vortex))?;
+
+        let ext_data_hash =
+            FpVar::new_witness(ns!(cs, "ext_data_hash"), || Ok(self.ext_data_hash))?;
+
         let account_secret =
             FpVar::new_witness(ns!(cs, "account_secret"), || Ok(self.account_secret))?;
 
@@ -304,6 +344,28 @@ impl ConstraintSynthesizer<Fr> for TransactionCircuit {
         let zero = FpVar::<Fr>::zero();
 
         // ============================================
+        // BIND THE POOL *AND* THE CLEARTEXT TRANSACTION DATA
+        // ============================================
+        // SECURITY (proof-is-a-bearer-instrument fix): public input 0 commits to
+        // BOTH the pool this proof may be spent in and the ExtData it authorises
+        // — recipient, value, value_sign, relayer, relayer_fee and both output
+        // ciphertexts. `sources/proof.move::make_public_inputs` recomputes this
+        // Poseidon2 on chain from the pool's own address and the ExtData actually
+        // presented, so a relayer holding a user's proof cannot re-point the
+        // withdrawal at itself, cannot raise the fee, and cannot swap the
+        // ciphertexts: any of those changes `ext_data_hash`, hence `context`,
+        // hence the proof no longer verifies.
+        //
+        // `ext_data_hash` deliberately has no other in-circuit structure. Its
+        // pre-image is variable-length cleartext that the chain already holds;
+        // hashing it here would cost thousands of constraints and prove nothing
+        // extra. Appearing inside this Poseidon2 is what keeps the signal in the
+        // constraint system (Tornado Nova needs a dummy squaring constraint for
+        // the same reason; we do not, because the hash IS a real use).
+        let expected_context = hasher_t3.hash2(&vortex, &ext_data_hash)?;
+        expected_context.enforce_equal(&context)?;
+
+        // ============================================
         // Verify account secret
         // ============================================
         let expected_hashed_account_secret = hasher_t2.hash1(&account_secret)?;
@@ -344,10 +406,40 @@ impl ConstraintSynthesizer<Fr> for TransactionCircuit {
             // This prevents overflow attacks
             enforce_range_check(&in_amounts[i], &amount_is_zero)?;
 
+            // ────────────────────────────────────────────────────────────────
+            // SECURITY (full-pool-drain fix): CONSTRAIN `path_index`.
+            //
+            // `path_index` is hashed into both the signature and the nullifier
+            // above. Nothing used to tie it to the leaf's REAL position, because
+            // the Merkle gadget inferred left/right from the path contents
+            // instead of from an index. So one note could be proved at any index
+            // — same note, same valid Merkle proof, a DIFFERENT nullifier every
+            // time — yielding unlimited spends that each satisfied value
+            // conservation.
+            //
+            // Two constraints close it:
+            //   1. `to_bits_le` is the CANONICAL decomposition (it enforces the
+            //      bits recompose to the value and lie below the modulus), so the
+            //      bits below cannot be a different pre-image of the same index.
+            //   2. Every bit at or above MERKLE_TREE_LEVEL must be zero. Without
+            //      this, `index` and `index + 2^26` would share the low 26 bits,
+            //      select the same siblings, produce the same root — and produce
+            //      DIFFERENT nullifiers. That is the original attack with one
+            //      extra step, so it is enforced unconditionally, for zero-value
+            //      dummy inputs too.
+            let index_bits_full = in_path_indices[i].to_bits_le()?;
+            for bit in index_bits_full.iter().skip(MERKLE_TREE_LEVEL) {
+                bit.enforce_equal(&Boolean::constant(false))?;
+            }
+            let index_bits = &index_bits_full[..MERKLE_TREE_LEVEL];
+
             // SECURITY: Verify Merkle proof only if amount is non-zero
-            // This optimization reduces constraints for zero-value inputs
+            // This optimization reduces constraints for zero-value inputs.
+            // The membership check is now INDEX-DRIVEN: `index_bits` decides the
+            // (left, right) orientation at each level, so a wrong index computes
+            // a wrong root.
             let merkle_path_membership =
-                merkle_paths[i].check_membership(&root, &commitment, &hasher_t3)?;
+                merkle_paths[i].check_membership(&root, &commitment, index_bits, &hasher_t3)?;
 
             // Only enforce Merkle membership when amount is non-zero
             let amount_is_non_zero = amount_is_zero.not();
@@ -503,6 +595,7 @@ fn test_circuit_with_valid_inputs() {
 
     let circuit = TransactionCircuit::new(
         vortex,
+        Fr::from(0u64), // ext_data_hash
         Fr::from(0u64), // root
         Fr::from(0u64), // public_amount
         nullifier_0,
@@ -581,6 +674,7 @@ fn test_account_secret_verification() {
 
         let circuit = TransactionCircuit::new(
             vortex,
+            Fr::from(0u64), // ext_data_hash
             Fr::from(0u64), // root
             Fr::from(0u64), // public_amount
             nullifier_0,
@@ -615,6 +709,7 @@ fn test_account_secret_verification() {
 
         let circuit = TransactionCircuit::new(
             vortex,
+            Fr::from(0u64), // ext_data_hash
             Fr::from(0u64), // root
             Fr::from(0u64), // public_amount
             nullifier_0,
@@ -649,6 +744,7 @@ fn test_account_secret_verification() {
 
         let circuit = TransactionCircuit::new(
             vortex,
+            Fr::from(0u64), // ext_data_hash
             Fr::from(0u64), // root
             Fr::from(0u64), // public_amount
             nullifier_0,

@@ -116,8 +116,16 @@ pub struct ProofOutput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProofInput {
-    // Public inputs.
+    // Public input 0 is `context = Poseidon2(vortex, extDataHash)`, which the
+    // circuit DERIVES — the caller supplies the two pre-images, not the result.
+    //
+    // `extDataHash` is a REQUIRED field with no default on purpose. An SDK that
+    // has not been updated for the ext-data binding will now fail loudly at JSON
+    // parse time ("missing field `extDataHash`") instead of quietly producing a
+    // proof that the chain will reject. Compute it with `ext_data_hash()` below
+    // rather than reimplementing the preimage in JS.
     pub vortex: String,
+    pub ext_data_hash: String,
     pub root: String,
     pub public_amount: String,
     pub input_nullifier_0: String,
@@ -165,6 +173,7 @@ pub fn prove(input_json: &str, proving_key_hex: &str) -> Result<String, JsValue>
     let pk = proving_key_cached(proving_key_hex)?;
 
     let vortex = parse_field_element(&input.vortex)?;
+    let ext_data_hash = parse_field_element(&input.ext_data_hash)?;
     let root = parse_field_element(&input.root)?;
     let public_amount = parse_field_element(&input.public_amount)?;
     let input_nullifier_0 = parse_field_element(&input.input_nullifier_0)?;
@@ -212,6 +221,7 @@ pub fn prove(input_json: &str, proving_key_hex: &str) -> Result<String, JsValue>
 
     let circuit = TransactionCircuit::new(
         vortex,
+        ext_data_hash,
         root,
         public_amount,
         input_nullifier_0,
@@ -364,6 +374,48 @@ pub fn verify(proof_json: &str, verifying_key_hex: &str) -> Result<bool, JsValue
         .map_err(|e| JsValue::from_str(&format!("Verify failed: {e}")))
 }
 
+/// Compute `extDataHash` — the commitment the proof binds to the cleartext
+/// transaction data.
+///
+/// EXPOSED SO THE SDK NEVER REIMPLEMENTS IT. The chain computes this same value
+/// in `sources/ext_data.move::hash` and folds it into public input 0; if the
+/// browser and the chain disagree by one byte, every proof is rejected. Keeping
+/// exactly one implementation (`crate::ext_data`) on the JS side of the boundary
+/// removes that entire failure mode.
+///
+/// * `recipient_hex` — where a WITHDRAW must be paid. `""` or `"0x0"` on a
+///   deposit or private-transfer leg, where nothing leaves the pool.
+/// * `value` / `value_sign` — magnitude and direction (`true` == deposit).
+/// * `relayer_hex` — `""` for self-submitted.
+/// * `relayer_fee` — 0 unless a relayer is named.
+/// * `enc0_hex` / `enc1_hex` — the two output-note ciphertexts, as hex.
+///
+/// Returns the hash as a u256 decimal string, ready to drop into
+/// [`ProofInput::ext_data_hash`].
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn ext_data_hash(
+    recipient_hex: &str,
+    value: u64,
+    value_sign: bool,
+    relayer_hex: &str,
+    relayer_fee: u64,
+    enc0_hex: &str,
+    enc1_hex: &str,
+) -> Result<String, JsValue> {
+    let ext = crate::ext_data::from_cli(
+        Some(recipient_hex),
+        value,
+        value_sign,
+        Some(relayer_hex),
+        relayer_fee,
+        Some(enc0_hex),
+        Some(enc1_hex),
+    )
+    .map_err(|e| JsValue::from_str(&format!("bad ext data: {e}")))?;
+    Ok(ext.hash().into_bigint().to_string())
+}
+
 /// Build a valid DEPOSIT [`ProofInput`] JSON for a pool, without the caller
 /// having to reimplement Poseidon in JS. Mirrors the native
 /// `prover::build_deposit_circuit_for_pool`: dummy (zero) input notes + two
@@ -400,8 +452,14 @@ pub fn build_deposit_input(
     let root = u256_decimal_to_field(root_dec)
         .map_err(|e| JsValue::from_str(&format!("bad root: {e}")))?;
 
-    let (circuit, _notes) = build_deposit_circuit_for_pool(vortex, root, amount, out0, out1)
-        .map_err(|e| JsValue::from_str(&format!("build deposit witness failed: {e}")))?;
+    // A deposit's ExtData: value flows IN, so no recipient, no relayer, no fee.
+    // The caller does not get to choose here — any other shape would be rejected
+    // on chain by `ext_data::assert_recipient` / `assert_relayer_fee`.
+    let ext = crate::prover::deposit_ext_data(amount);
+
+    let (circuit, _notes) =
+        build_deposit_circuit_for_pool(vortex, &ext, root, amount, out0, out1)
+            .map_err(|e| JsValue::from_str(&format!("build deposit witness failed: {e}")))?;
 
     // Empty Merkle paths (zero-value inputs => membership check skipped).
     let empty_path: Vec<[String; 2]> = (0..MERKLE_TREE_LEVEL)
@@ -411,6 +469,7 @@ pub fn build_deposit_input(
 
     let input = serde_json::json!({
         "vortex": fe(&circuit.vortex),
+        "extDataHash": fe(&circuit.ext_data_hash),
         "root": fe(&circuit.root),
         "publicAmount": fe(&circuit.public_amount),
         "inputNullifier0": fe(&circuit.input_nullifier_0),

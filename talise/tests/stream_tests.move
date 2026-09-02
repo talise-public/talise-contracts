@@ -13,6 +13,16 @@
 ///   • cancel returns the undistributed remainder to the sender
 ///   • worker add/remove + remove-of-absent aborts
 ///
+/// v2 hardening:
+///   • create_v2 rejects a backdated start and an unbounded tranche count
+///   • cancel_and_withdraw_v2 settles vested tranches first, THROUGH a
+///     sender-set pause (the freeze-then-take theft)
+///   • cancel is single-shot; a second call aborts instead of emitting a
+///     second terminal event
+///   • @0x0 recipients rejected; a paused registry blocks new funding but
+///     never blocks the exits
+///   • pause/resume/set_paused reject no-ops
+///
 /// Caps use a dummy coin type `T = SUI` via `coin::mint_for_testing` →
 /// `coin::into_balance` to obtain the `Balance<T>` that `create` expects.
 #[test_only]
@@ -539,6 +549,272 @@ fun remove_absent_worker_aborts() {
     let cap = ts::take_from_sender<StreamAdminCap>(&scenario);
     let mut reg = ts::take_shared<StreamRegistry>(&scenario);
     stream::remove_worker(&mut reg, &cap, RANDO); // never added → abort
+    ts::return_shared(reg);
+    ts::return_to_sender(&scenario, cap);
+    ts::end(scenario);
+}
+
+// ───────────────────────────────────────────────────────────────────
+// v2 hardening
+
+/// SENDER funds a stream through `create_v2`, which validates the schedule
+/// against the clock. Clock is at ms=0.
+fun fund_stream_v2(
+    scenario: &mut ts::Scenario,
+    total: u64,
+    tranche_amount: u64,
+    num_tranches: u64,
+    start_ms: u64,
+): ID {
+    ts::next_tx(scenario, SENDER);
+    let mut reg = ts::take_shared<StreamRegistry>(scenario);
+    let c = clock::create_for_testing(ts::ctx(scenario));
+    let funds = coin::mint_for_testing<SUI>(total, ts::ctx(scenario)).into_balance();
+    let sid = stream::create_v2<SUI>(
+        &mut reg,
+        funds,
+        RECIPIENT,
+        tranche_amount,
+        num_tranches,
+        start_ms,
+        INTERVAL,
+        &c,
+        ts::ctx(scenario),
+    );
+    clock::destroy_for_testing(c);
+    ts::return_shared(reg);
+    sid
+}
+
+#[test]
+fun create_v2_accepts_a_future_schedule() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    ts::next_tx(&mut scenario, SENDER);
+    let s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+    assert_eq!(stream::escrow_value(&s), 300);
+    assert_eq!(stream::tranches_done(&s), 0);
+    ts::return_shared(s);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::EStartInPast)]
+fun create_v2_rejects_a_backdated_start() {
+    // The bug `create` has: `_clock` is ignored, so start_ms = 0 makes every
+    // tranche due the instant the stream is shared and the agreed schedule
+    // never exists. create_v2 reads the clock.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, SENDER);
+    let mut reg = ts::take_shared<StreamRegistry>(&scenario);
+    let mut c = clock::create_for_testing(ts::ctx(&mut scenario));
+    clock::set_for_testing(&mut c, 1_000_000); // "now" is well past start
+    let funds = coin::mint_for_testing<SUI>(300, ts::ctx(&mut scenario)).into_balance();
+    let _sid = stream::create_v2<SUI>(
+        &mut reg, funds, RECIPIENT, 100, 3, 0, INTERVAL, &c, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c);
+    ts::return_shared(reg);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ETooManyTranches)]
+fun create_v2_rejects_an_unbounded_schedule() {
+    // `claim_accrued` walks every due tranche in ONE tx, so a schedule this
+    // long strands the escrow behind the gas limit forever.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let _sid = fund_stream_v2(&mut scenario, 10_000_000, 1, 1_000_001, START);
+    ts::end(scenario);
+}
+
+/// The theft the audit found: pause blocks `claim_accrued`, so the sender
+/// freezes the recipient's only self-service exit and then cancels, taking
+/// tranches the recipient had already earned. `cancel_and_withdraw_v2`
+/// settles first and settles THROUGH the pause.
+#[test]
+fun cancel_v2_pays_vested_tranches_even_while_paused() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    // SENDER pauses at a point where two tranches are already due.
+    ts::next_tx(&mut scenario, SENDER);
+    {
+        let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+        stream::pause<SUI>(&mut s, ts::ctx(&mut scenario));
+        ts::return_shared(s);
+    };
+
+    ts::next_tx(&mut scenario, SENDER);
+    {
+        let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+        let mut c = clock::create_for_testing(ts::ctx(&mut scenario));
+        clock::set_for_testing(&mut c, START + INTERVAL); // tranches 1+2 due
+        let refund = stream::cancel_and_withdraw_v2<SUI>(
+            &mut s, &c, ts::ctx(&mut scenario),
+        );
+        // Recipient earned 200; only the unvested 100 comes back.
+        assert_eq!(refund.value(), 100);
+        assert_eq!(stream::released_amount(&s), 200);
+        assert_eq!(stream::tranches_done(&s), 2);
+        assert!(stream::is_cancelled(&s));
+        coin::burn_for_testing(refund);
+        clock::destroy_for_testing(c);
+        ts::return_shared(s);
+    };
+
+    // The 200 really landed with RECIPIENT.
+    ts::next_tx(&mut scenario, RECIPIENT);
+    {
+        let c1 = ts::take_from_sender<coin::Coin<SUI>>(&scenario);
+        let c2 = ts::take_from_sender<coin::Coin<SUI>>(&scenario);
+        assert_eq!(c1.value() + c2.value(), 200);
+        coin::burn_for_testing(c1);
+        coin::burn_for_testing(c2);
+    };
+
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ENotSender)]
+fun cancel_v2_rejects_non_sender() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    ts::next_tx(&mut scenario, RANDO);
+    let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+    let c = clock::create_for_testing(ts::ctx(&mut scenario));
+    let stolen = stream::cancel_and_withdraw_v2<SUI>(&mut s, &c, ts::ctx(&mut scenario));
+    coin::burn_for_testing(stolen);
+    clock::destroy_for_testing(c);
+    ts::return_shared(s);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ECancelled)]
+fun second_cancel_aborts_instead_of_emitting_a_second_terminal_event() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    ts::next_tx(&mut scenario, SENDER);
+    let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+    let first = stream::cancel_and_withdraw<SUI>(&mut s, ts::ctx(&mut scenario));
+    coin::burn_for_testing(first);
+    let second = stream::cancel_and_withdraw<SUI>(&mut s, ts::ctx(&mut scenario));
+    coin::burn_for_testing(second);
+    ts::return_shared(s);
+    ts::end(scenario);
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Zero-address + paused-registry funding gate + no-op transitions
+
+#[test, expected_failure(abort_code = stream::EZeroRecipient)]
+fun create_rejects_zero_address_recipient() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, SENDER);
+    let mut reg = ts::take_shared<StreamRegistry>(&scenario);
+    let c = clock::create_for_testing(ts::ctx(&mut scenario));
+    let funds = coin::mint_for_testing<SUI>(300, ts::ctx(&mut scenario)).into_balance();
+    let _sid = stream::create<SUI>(
+        &mut reg, funds, @0x0, 100, 3, START, INTERVAL, &c, ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c);
+    ts::return_shared(reg);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ERegistryPaused)]
+fun paused_registry_blocks_new_funding() {
+    // A paused registry cannot release, so it must not keep taking custody
+    // of money it has told itself not to pay out.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    {
+        let cap = ts::take_from_sender<StreamAdminCap>(&scenario);
+        let mut reg = ts::take_shared<StreamRegistry>(&scenario);
+        stream::set_paused(&mut reg, &cap, true);
+        ts::return_shared(reg);
+        ts::return_to_sender(&scenario, cap);
+    };
+
+    let _sid = fund_stream(&mut scenario, 300, 100, 3);
+    ts::end(scenario);
+}
+
+#[test]
+fun claim_accrued_still_works_while_the_registry_is_paused() {
+    // The exits stay ungated: a kill switch must never trap escrowed funds.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    {
+        let cap = ts::take_from_sender<StreamAdminCap>(&scenario);
+        let mut reg = ts::take_shared<StreamRegistry>(&scenario);
+        stream::set_paused(&mut reg, &cap, true);
+        ts::return_shared(reg);
+        ts::return_to_sender(&scenario, cap);
+    };
+
+    ts::next_tx(&mut scenario, RANDO);
+    let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+    let mut c = clock::create_for_testing(ts::ctx(&mut scenario));
+    clock::set_for_testing(&mut c, START);
+    stream::claim_accrued<SUI>(&mut s, &c, ts::ctx(&mut scenario));
+    assert_eq!(stream::released_amount(&s), 100);
+    clock::destroy_for_testing(c);
+    ts::return_shared(s);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ENoOpTransition)]
+fun pause_twice_aborts() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    ts::next_tx(&mut scenario, SENDER);
+    let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+    stream::pause<SUI>(&mut s, ts::ctx(&mut scenario));
+    stream::pause<SUI>(&mut s, ts::ctx(&mut scenario));
+    ts::return_shared(s);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ENoOpTransition)]
+fun resume_without_a_pause_aborts() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let sid = fund_stream_v2(&mut scenario, 300, 100, 3, START);
+
+    ts::next_tx(&mut scenario, SENDER);
+    let mut s = ts::take_shared_by_id<Stream<SUI>>(&scenario, sid);
+    stream::resume<SUI>(&mut s, ts::ctx(&mut scenario));
+    ts::return_shared(s);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = stream::ENoOpTransition)]
+fun set_paused_rejects_a_no_op() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let cap = ts::take_from_sender<StreamAdminCap>(&scenario);
+    let mut reg = ts::take_shared<StreamRegistry>(&scenario);
+    stream::set_paused(&mut reg, &cap, false); // already false
     ts::return_shared(reg);
     ts::return_to_sender(&scenario, cap);
     ts::end(scenario);

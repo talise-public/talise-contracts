@@ -5,12 +5,19 @@ version = "0.1.0"
 
 # Standalone package: an on-chain, NON-CUSTODIAL standing order ("rule"). A user
 # funds a `StandingOrder<T>` shared object that holds the rule's pot as a
-# `Balance<T>`; a registered worker can ONLY release the pre-authorized
+# `Balance<T>`; ANYONE may then call `execute_due` to release the pre-authorized
 # `amount_per` to the hardwired `recipient` once each `interval_ms` is due
 # (Clock-gated). The owner can pause/resume/top-up/cancel-and-refund at any time.
-# The worker has no extraction surface — funds can only flow to the recipient the
-# owner set at creation, never more than the schedule allows. Mirrors the audited
-# talise::stream worker+Clock release model, generalized to run open-ended.
+#
+# `execute_due` is PERMISSIONLESS and is NOT worker-gated. The registry still
+# carries a `worker_addresses` list and `add_worker`/`remove_worker`, but they
+# are VESTIGIAL — nothing reads them, and registering a worker authorizes
+# nothing. Releases are safe because the caller has zero discretion: funds can
+# only flow to the recipient the owner set at creation, only `amount_per` at a
+# time, only once per interval, and never before `next_due_ms`. Missed intervals
+# are SKIPPED rather than banked, so a long-paused rule cannot fire a backlog.
+#
+# The only privileged surface is the `AutomationAdminCap` global pause.
 
 [dependencies]
 

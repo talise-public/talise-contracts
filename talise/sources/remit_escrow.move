@@ -50,6 +50,8 @@ const ENotSender: u64 = 728;
 const EFrozen: u64 = 729;
 const EWorkerAlreadyAdded: u64 = 730;
 const EWorkerNotFound: u64 = 731;
+// APPEND-ONLY: 720-731 are already mapped by shipped clients.
+const ENoOpTransition: u64 = 732;
 
 // ───────────────────────────────────────────────────────────────────
 // Objects
@@ -103,6 +105,11 @@ public struct WorkerAdded has copy, drop { worker: address }
 public struct WorkerRemoved has copy, drop { worker: address }
 public struct TreasuryChanged has copy, drop { treasury: address }
 
+/// The registry-wide kill switch flipping. Previously this transition left no
+/// trace at all — the one admin action that halts every cash-out was the one
+/// action an indexer could not see.
+public struct RegistryPauseChanged has copy, drop { paused: bool }
+
 // ───────────────────────────────────────────────────────────────────
 // Bootstrap
 
@@ -131,8 +138,15 @@ public fun remove_worker(registry: &mut RemitRegistry, _cap: &RemitAdminCap, wor
     event::emit(WorkerRemoved { worker });
 }
 
+/// Admin: global kill switch (blocks `open`, `commit` and `release`; the
+/// `reclaim`/`cancel` refund exits stay open by design). Rejects a no-op so
+/// every emitted transition is a real one.
 public fun set_paused(registry: &mut RemitRegistry, _cap: &RemitAdminCap, paused: bool) {
+    assert!(paused != registry.paused, ENoOpTransition);
+
     registry.paused = paused;
+
+    event::emit(RegistryPauseChanged { paused });
 }
 
 public fun set_treasury(registry: &mut RemitRegistry, _cap: &RemitAdminCap, treasury: address) {

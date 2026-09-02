@@ -47,6 +47,28 @@ const EInvalidRelayerFee: u64 = 811;
 /// money path, and it firing means a code path paid out value the SNARK never
 /// authorised (which is exactly what F-1 did).
 const EValueNotConserved: u64 = 812;
+/// The ExtData's `recipient` is inconsistent with its leg: `@0x0` on a withdraw
+/// (the coin would be burned), or non-zero on a deposit / private transfer
+/// (nothing leaves the pool, so the field would be a free malleability slot).
+const EInvalidRecipient: u64 = 813;
+/// The two revealed input nullifiers are EQUAL. Previously the second
+/// `Table::add` aborted with a raw framework code instead of a named one; this
+/// makes the double-spend-within-one-transaction case diagnosable.
+const EDuplicateNullifier: u64 = 814;
+/// The object's `version` does not match the running package's
+/// `constants::package_version!()`. Asserted FIRST in every mutating entry
+/// point, so a superseded package generation cannot touch shared state.
+const EWrongVersion: u64 = 815;
+/// `new()` was called without the package `Publisher`, or a cap/registry was
+/// presented that this package did not mint.
+const ENotAuthorized: u64 = 816;
+/// A pool was constructed without explicit deposit/withdraw caps, or `set_caps`
+/// was handed a zero cap. Zero is not "unlimited" any more — the disabled state
+/// is `option::none()` and must be chosen deliberately.
+const EInvalidCap: u64 = 817;
+/// `set_paused` was asked for a pause whose expiry is in the past, or beyond
+/// `MAX_PAUSE_MS` from now. A pause with no bounded end strands every note.
+const EInvalidPauseWindow: u64 = 818;
 
 // === Package View Functions ===
 
@@ -63,3 +85,9 @@ public(package) fun value_exceeds_field_modulus(): u64 { EValueExceedsFieldModul
 public(package) fun compliance_refused(): u64 { EComplianceRefused }
 public(package) fun invalid_relayer_fee(): u64 { EInvalidRelayerFee }
 public(package) fun value_not_conserved(): u64 { EValueNotConserved }
+public(package) fun invalid_recipient(): u64 { EInvalidRecipient }
+public(package) fun duplicate_nullifier(): u64 { EDuplicateNullifier }
+public(package) fun wrong_version(): u64 { EWrongVersion }
+public(package) fun not_authorized(): u64 { ENotAuthorized }
+public(package) fun invalid_cap(): u64 { EInvalidCap }
+public(package) fun invalid_pause_window(): u64 { EInvalidPauseWindow }

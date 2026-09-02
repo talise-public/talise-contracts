@@ -17,14 +17,48 @@ module talise_privacy::constants;
 
 // === Package View Functions ===
 
+/// The OPERATIONAL package generation.
+///
+/// Every mutating entry point in `shielded_pool` asserts the object's stored
+/// `version` equals this before anything else, and `migrate` is what advances a
+/// stored object to it. Old published package versions stay callable forever on
+/// Sui, so without this seam a future fix cannot retire the code it replaces —
+/// which is precisely the position this package was in when the unconstrained
+/// `path_index` and the missing ext-data commitment were found. Both required a
+/// new verifying key, hence a fresh publish, so the seam is being installed at
+/// the one moment it is free to install.
+///
+/// BUMP THIS whenever a published mutator's behaviour changes in a way that must
+/// not be reachable through the old bytecode, and ship the matching `migrate`.
+public(package) macro fun package_version(): u64 {
+    1
+}
+
 /// Single-party OsRng dev VK (matches `circuit/keys/vk_sui.hex` and
 /// prove_deposit's persisted key, verified byte-for-byte). See the module
 /// header for the exact trust assumption: not outsider-forgeable, but not yet
 /// the multi-party-ceremony output trustless mainnet at scale requires.
+///
+/// ── REGENERATED (Phase-1 soundness fixes) ─────────────────────────────────
+/// This key does NOT verify proofs from the pre-fix circuit, and the pre-fix
+/// key does not verify proofs from the current one. That is not incidental: the
+/// two fixes CHANGE THE CONSTRAINT SYSTEM, so the verifying key had to be
+/// regenerated and this package CANNOT ship as a Move upgrade —
+///   * the Merkle gadget became index-driven and the path index is now
+///     bit-decomposed and bounded (adds constraints); and
+///   * public input 0 became `poseidon_bn254([pool_field, ext_data_hash])`,
+///     enforced in-circuit (adds a Poseidon).
+/// It requires a FRESH PUBLISH against a newly generated key. Deploying this
+/// bytecode against the old key, or the old bytecode against this key, makes
+/// every proof fail to verify — which fails closed, but bricks the pool.
+///
+/// The public-input ARITY is unchanged at 8, which is not a coincidence either:
+/// `sui::groth16` refuses more than 8 (`MaxPublicInputs`), so the ext-data
+/// commitment had to be folded into an existing slot. See `proof.move`.
 public(package) macro fun verifying_key(): vector<u8> {
     // Single-party OsRng dev VK == circuit/keys/vk_sui.hex (byte-matched).
     // Multi-party ceremony output replaces this wholesale before scale.
-    x"0400f07bc59c5d8eea2d649783a55fcbc64dd793fa1d102e87bb7872bf7fc6853adb445f837298fe2cdc8f935f1658612acec5d538831b9a6542412bbf36321ff5acd09efdf65b13e029ed3b8b3f5a6ebe1b68c12c0c847918db75267527e5a87a0201288a0d169552021541b9ffd92e959ad3dac3e8a21608369684683ae512a1868d2f05c002d9fc6dd1d61d6741a4c262970b896abbda2ee5c8c8b28085ac7226a2ac22840639b823f79dc682d2ffbabf053562c44c018e5c3326e1ca3e04703e766fdc2aeaade5b3d890979bb2b27e9fed88542f9e0e12597e697624309d09000000000000008ff673d2e70b20cf402f0eb3ac0c2c5b29acacacde983fdf16ae05d0e390b512de33cdb8f0886968fd89b590b0674679306803af6e8ee1a6ea595da51918122c81b949bd05f397ccec60a1a10c3fb7c7e9fb26c654654b7595b157249bd4439729479f9487d16c5590dbd6c9d5e6f25ec46ceabc3ae9af3b4101b7f132c40f233dd7031fdb1257e7a66b7bd72d7982913efc556c0782faf2a026b9855591f383e223ccce2f9cc47c2e85ba4c0223d3442cfea04104d3b48014da37aa19b57306cd18602b8c1955902007e772e70eac9fd19b9e520b3e54bb37015f8309d0e922883762fc1fc4aa8956e1c5f7b352db26b5f46996df5baf69100adaad7e9d7118cb4ae1fbbed3ea13f96779f1be6fb248ba5622afb4ebc92bcdf93f62c72a4b14"
+    x"97aab36c19591c491ab79f25dbd92c93779279d3c80a2074a37c4ccecb8d2514865e420f7ee8505aaede673c1d1ae432a0c66177e45b48c8fbb35ad90e90422a423194ae9359de1dbb4107a90bb7c1485f0e3aadf45f721880ef1b07034510ac82085d05485c150576d8645fcf9b653a51e2174cd785130d826c367067a27c2397746a28200c9ffdfc21415490ea028ff833b6b7cd4f5096dff7094bcff65b030430520c7b267b1f0a1dfd922ed68cb0febe3d0c48038bdf7d7c0c4a1c83080e9e2296125ba342d47ca41444c62e1660cc223b76a10178ed290af07aadcc909c0900000000000000c8189d69d1193e54dad595ee8b185fb9385221eb44d250d4e80e6560570b0299c6406a4f1d55ecb354de527fc0e94aff81a3a0f9b363c125a37f78e67272a2a35e306afca7aec3b1bae82cc578743b4120b3171b64b50b6d118f15edd6105827997f92324b98c20b21f7841a01b5c0b5bf336954c081725cd4f24f1c5d31052ec8e79b5d7885ec6589f910f229bbc54911cb1782eb6f60279a565a0b1e11cc2bb22e1f7b5aa6f6c49995ddc32ecce1fa31585034fdec52ffbcb82212eabc0590a9b81bc3aefdd5ea9b6e206c14c8b635c4e667ad6274bb01bbb1ae6c16dc7b85521f96838fddf02161a205e79e1db475cb6ee91fbbae9e4ea44d1e0412bcdb0666362d6ab8599e48a49018249a2f9f9abd4a29d20afa6950b187b8ff0fcaca92"
 }
 
 /// BN254 scalar field modulus. Native `poseidon_bn254` and `groth16::bn254()`

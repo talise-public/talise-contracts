@@ -236,10 +236,13 @@ fun auto_swap_extract_drains_then_remove_branch() {
     ts::end(scenario);
 }
 
-#[test]
-fun auto_swap_deposit_zero_output_destroys_balance() {
-    // Force the `else { destroy_zero }` branch in auto_swap_deposit by
-    // extracting then re-depositing a zero-value balance.
+#[test, expected_failure(abort_code = vault::EZeroSwapOutput)]
+fun auto_swap_deposit_rejects_zero_output() {
+    // REGRESSION (was `auto_swap_deposit_zero_output_destroys_balance`, which
+    // asserted the bug was correct behaviour): the worker extracts real funds,
+    // walks off with them, and closes the hot potato with `balance::zero()`.
+    // The ticket is the only thing forcing the funds back, so a zero-value
+    // output must abort rather than book a swap of nothing.
     let mut scenario = ts::begin(PUBLISHER);
     setup_registry(&mut scenario);
     setup_user_vault(&mut scenario, USER);
@@ -262,16 +265,74 @@ fun auto_swap_deposit_zero_output_destroys_balance() {
     let (extracted, ticket) = vault::auto_swap_extract<SUI>(
         &mut v2, &mut registry, &cap, 5_000, &c, ts::ctx(&mut scenario),
     );
-    // Burn the extracted balance and substitute a zero-value Dest balance.
+    // Burn the extracted balance and substitute a zero-value Dest balance —
+    // this is exactly the attack: 5_000 SUI left the vault and nothing
+    // comes back.
     sui::balance::destroy_for_testing(extracted);
     let zero_out = sui::balance::zero<SUI>();
     vault::auto_swap_deposit<SUI>(&mut v2, zero_out, ticket, &c);
-    assert_eq!(vault::auto_swaps_total(&v2), 1);
+
+    // Unreachable — the deposit above aborts. Present so the ticket (no
+    // `drop`) type-checks.
+    clock::destroy_for_testing(c);
+    ts::return_shared(registry);
+    ts::return_shared(v2);
+    ts::return_shared(cap);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = vault::EZeroSwapOutput)]
+fun auto_swap_deposit_to_owner_rejects_zero_output() {
+    // Same hole in the v4 owner-routing sink. A stale bag balance of the same
+    // Dest type would otherwise flush out and disguise the empty swap, so the
+    // guard reads the OUTPUT, not the combined total: here the vault already
+    // holds SUI in the bag.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    setup_user_vault(&mut scenario, USER);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut v = ts::take_shared<TaliseVault>(&scenario);
+    let funded = coin::mint_for_testing<SUI>(10_000, ts::ctx(&mut scenario));
+    vault::deposit<SUI>(&mut v, funded, ts::ctx(&mut scenario));
+    vault::enable_auto_swap<SUI>(&v, 10_000, 0, ts::ctx(&mut scenario));
+    ts::return_shared(v);
+
+    ts::next_tx(&mut scenario, USER);
+    let cap = ts::take_shared<AutoSwapCap<SUI>>(&scenario);
+
+    ts::next_tx(&mut scenario, WORKER);
+    let mut v2 = ts::take_shared<TaliseVault>(&scenario);
+    let mut registry = ts::take_shared<AutoSwapRegistry>(&scenario);
+    let c = clock::create_for_testing(ts::ctx(&mut scenario));
+
+    let (extracted, ticket) = vault::auto_swap_extract<SUI>(
+        &mut v2, &mut registry, &cap, 5_000, &c, ts::ctx(&mut scenario),
+    );
+    sui::balance::destroy_for_testing(extracted);
+    vault::auto_swap_deposit_to_owner<SUI>(
+        &mut v2, sui::balance::zero<SUI>(), ticket, &c, ts::ctx(&mut scenario),
+    );
 
     clock::destroy_for_testing(c);
     ts::return_shared(registry);
     ts::return_shared(v2);
     ts::return_shared(cap);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = vault::EZeroRecipient)]
+fun withdraw_and_send_rejects_zero_address() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_user_vault(&mut scenario, USER);
+
+    ts::next_tx(&mut scenario, USER);
+    let mut v = ts::take_shared<TaliseVault>(&scenario);
+    let funded = coin::mint_for_testing<SUI>(1_000, ts::ctx(&mut scenario));
+    vault::deposit<SUI>(&mut v, funded, ts::ctx(&mut scenario));
+    vault::withdraw_and_send<SUI>(&mut v, 500, @0x0, ts::ctx(&mut scenario));
+
+    ts::return_shared(v);
     ts::end(scenario);
 }
 

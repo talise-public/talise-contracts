@@ -6,57 +6,74 @@
 /// One `transact()` performs deposit / private-transfer / withdraw, gated by a
 /// Groth16 proof.
 ///
-/// `process_transaction` ORDERING IS THE SPEC (verbatim from the reference's
-/// 11 steps, plus our compliance gate slotted in AFTER verify):
-///   1. pool-address bind   (anti cross-pool replay)        — fatal
-///   2. known-root          (proof targets a real root)
-///   3. relayer             (submitter == named relayer)
-///  3b. relayer-fee policy  (F-1 fix; cleartext-only, ADDS refusals)
-///   4. public-value tie    (proof.public_value == ext.public_value) — fatal
-///   5. nullifier-unspent   (no double-spend)
-///   6. groth16 verify      (soundness)
-///   7. compliance gate     (AFTER verify; can only ADD refusals)
-///   8. coin move           (deposit in / withdraw out)
-///   9. write nullifiers    (+ emit NullifierSpent)
-///  10. append_pair         (+ emit NewCommitment x2)
+/// `process_transaction` ORDERING IS THE SPEC:
+///   0. package version    (a superseded generation touches nothing)   — fatal
+///   1. pool-address bind  (anti cross-pool replay)                    — fatal
+///   2. known-root         (proof targets a real root)
+///   3. relayer            (submitter == named relayer)
+///  3b. relayer-fee policy (F-1 fix; cleartext-only, ADDS refusals)
+///  3c. recipient shape    (a withdraw names a destination; others do not)
+///   4. public-value tie   (proof.public_value == ext.public_value)    — fatal
+///   5. nullifier-unspent  (no double-spend, incl. n0 == n1)
+///   6. groth16 verify     (soundness — AND the ext-data binding, see below)
+///   7. compliance gate    (AFTER verify; can only ADD refusals)
+///   8. coin move          (deposit in / withdraw out TO THE COMMITTED RECIPIENT)
+///   9. write nullifiers   (+ emit NullifierSpent)
+///  10. append_pair        (+ emit NewCommitment x2)
 ///  11. relayer fee
 ///  12. value-conservation invariant (Δbalance == signed public value) — fatal
-///
-/// The two drop-prone-fatal checks are (1) pool-address binding and (4) the
-/// public-value tie — both are explicit and tested.
 ///
 /// ── PHASE-0 SECURITY FIX (F-1, permissionless pool drain) ──────────────────
 /// Before Phase 0, step 11 paid `ext_data.relayer_fee()` out of `self.balance`
 /// with no cap, no relayer restriction, and — on the private leg
-/// (`ext_data.value() == 0`) — no compliance gate at all, because step 7
-/// returned EARLY on `value == 0` and the `paused` assertion sat BELOW that
-/// return. On that leg `public_value` is `0 mod r`, so the SNARK proves nothing
-/// about the fee: a valid proof of a trivial all-zero-value transfer (provable
-/// by ANYONE, no notes required — zero-amount inputs skip Merkle membership)
-/// authorised an arbitrary payout, repeatable for the whole balance, and
-/// `set_paused` could not stop it.
+/// (`ext_data.value() == 0`) — no compliance gate at all. Three changes closed
+/// it and each still stands alone: step 3b `assert_relayer_fee`, step 7's
+/// `paused` assertion moved above the `value == 0` early return, and step 12's
+/// runtime `assert_value_conserved`.
 ///
-/// Three changes close it, and each stands alone:
-///   * step 3b `assert_relayer_fee` — a fee is payable ONLY on a public leg
-///     (`value > 0`), only up to `value`, only up to an IMMUTABLE
-///     `MAX_RELAYER_FEE_BPS` share of `value`, only up to the operator's
-///     absolute `RelayerPolicy.max_fee`, and only to the ONE configured
-///     official relayer. Fail-closed: a pool with no policy pays no fee.
-///   * step 7 `assert_compliant` — `paused` is now asserted FIRST, for every
-///     leg including the private one, so the kill switch actually kills.
-///   * step 12 `assert_value_conserved` — the pool-balance invariant is now
-///     CHECKED at runtime, not merely reasoned about: `Δbalance` must equal the
-///     signed public value that step 4 tied to the proof. F-1 was exactly this
-///     equation being off by `relayer_fee`.
+/// ── PHASE-1 SECURITY FIX (a proof was a BEARER INSTRUMENT) ─────────────────
+/// Two independent defects, both of which required a new verifying key and a
+/// fresh publish (they change the constraint system; see `constants.move`):
+///
+///   D-1  The circuit's Merkle gadget took no index — it inferred left/right
+///        from the path contents. But `path_index` is hashed into the nullifier.
+///        So one note could be proved at ANY index: same note, same valid Merkle
+///        proof, a DIFFERENT nullifier each time. Every such withdrawal
+///        satisfied value conservation, so the pool drained. Fixed in
+///        `circuit/src/merkle_tree.rs` + `circuit/src/circuit/mod.rs`: the index
+///        is decomposed to bits, the bits above the tree height are forced to
+///        zero, and those bits drive the hashing order.
+///
+///   D-2  NOTHING in the public inputs committed to the recipient, the relayer
+///        or the fee, and step 8 RETURNED the withdrawal coin to the PTB caller.
+///        So whoever landed the transaction took the money: a relayer handed a
+///        user's proof routed the coin to itself, spent the user's nullifiers,
+///        and the user got nothing. Fixed by (a) `ExtData` gaining an explicit
+///        `recipient` that step 8 now `public_transfer`s to, and (b) public
+///        input 0 becoming `poseidon_bn254([pool_field, ext_data.hash()])` — see
+///        `proof.move`'s header for why this is folded into an EXISTING slot
+///        rather than added as a ninth (`sui::groth16` caps a proof at eight).
+///
+/// ── COMPLIANCE: WHAT THIS MODULE ACTUALLY DOES ─────────────────────────────
+/// This header used to claim the public legs screened against
+/// `talise::compliance::assert_clear_external`. They do not, and never did:
+/// `Move.toml` declares an EMPTY `[dependencies]` and no `use talise::` appears
+/// anywhere in `sources/`. The claim is removed rather than left standing,
+/// because a header asserting sanctions screening that does not exist is worse
+/// than no header. What `assert_compliant` really enforces is listed at its
+/// definition: a bounded kill switch plus per-leg value caps. Wiring the shared
+/// registry is tracked as phase-2 work and is NOT done here.
 module talise_privacy::shielded_pool;
 
 use std::{ascii::String, type_name};
 use sui::{
     balance::{Self, Balance},
+    clock::Clock,
     coin::{Self, Coin},
     dynamic_field as df,
     dynamic_object_field as dof,
-    groth16::{Self, Curve, PreparedVerifyingKey, PublicProofInputs},
+    groth16::{Self, Curve, PreparedVerifyingKey},
+    package::{Self, Publisher},
     table::{Self, Table},
     transfer::Receiving
 };
@@ -82,6 +99,11 @@ const EPoolAlreadyExists: u64 = 807;
 const EComplianceRefused: u64 = 810;
 const EInvalidRelayerFee: u64 = 811;
 const EValueNotConserved: u64 = 812;
+const EDuplicateNullifier: u64 = 814;
+const EWrongVersion: u64 = 815;
+const ENotAuthorized: u64 = 816;
+const EInvalidCap: u64 = 817;
+const EInvalidPauseWindow: u64 = 818;
 
 // === Constants ===
 
@@ -97,7 +119,25 @@ const MAX_RELAYER_FEE_BPS: u64 = 500;
 
 const BPS_DENOMINATOR: u64 = 10_000;
 
+/// The LONGEST a single pause may run: 72 hours in milliseconds.
+///
+/// A pause covers the withdraw leg, so an open-ended pause strands every note in
+/// the pool permanently. `PoolAdminCap` has no rotation, so "the operator will
+/// unpause" is not an invariant — a lost cap makes it impossible and a stolen cap
+/// makes it hostile. Bounding the window means the exit is always reachable
+/// without anyone's cooperation: the pause expires on the `Clock`.
+///
+/// RESIDUAL RISK, stated plainly: a holder of a stolen cap can re-pause each time
+/// the window lapses. This bound converts "funds locked forever" into "funds
+/// locked in 72-hour increments by an attacker who also has the cap"; closing
+/// that gap requires cap rotation/revocation, which is deliberately NOT in this
+/// change.
+const MAX_PAUSE_MS: u64 = 72 * 60 * 60 * 1000;
+
 // === Structs ===
+
+/// One-time witness — claims the package `Publisher` in `init`.
+public struct SHIELDED_POOL has drop {}
 
 /// Key for the Merkle tree stored as a dynamic object field on the pool
 /// (same dof idiom as `yield_router`'s venue receipts).
@@ -105,20 +145,14 @@ public struct MerkleTreeKey() has copy, drop, store;
 
 /// Key for the `RelayerPolicy` stored as a dynamic FIELD on the pool.
 ///
-/// WHY A DYNAMIC FIELD AND NOT TWO MORE `ShieldedPool` FIELDS: a Sui package
-/// upgrade may add new types and new public functions but may NOT change the
-/// layout of an existing struct. `ShieldedPool` is already published, so adding
-/// `official_relayer` / `max_relayer_fee` fields to it would make this fix
-/// un-upgradeable (`sui client upgrade` would fail the compatibility check).
-/// A new key type + a new value type attached as a dynamic field is additive
-/// and therefore upgrade-safe. See UPGRADE-PHASE0.md.
+/// Kept as a dynamic field (rather than two more `ShieldedPool` fields) because
+/// that is how it shipped and moving it now would buy nothing.
 public struct RelayerPolicyKey() has copy, drop, store;
 
 /// Who may charge a relayer fee, and the operator's absolute per-tx ceiling.
 ///
 /// The zero value (`@0x0`, 0) is CLOSED: no relayer is official and no fee may
-/// be paid. That is also what a pool created by a pre-Phase-0 package reads as,
-/// because the dynamic field is simply absent (see `relayer_policy_or_closed`).
+/// be paid.
 public struct RelayerPolicy has copy, drop, store {
     /// The ONE address that may receive a fee. `@0x0` == fees closed.
     relayer: address,
@@ -129,28 +163,37 @@ public struct RelayerPolicy has copy, drop, store {
 
 public struct ShieldedPool<phantom CoinType> has key {
     id: UID,
+    /// Operational package generation. Asserted FIRST in every mutating entry
+    /// point. Old published package versions stay callable forever on Sui, so
+    /// without this seam a future fix could not retire the code it replaces —
+    /// which is exactly the position this package was in when D-1 and D-2 were
+    /// found. `migrate` advances it.
+    version: u64,
     curve: Curve,
     vk: PreparedVerifyingKey,
     balance: Balance<CoinType>,
     nullifier_hashes: Table<u256, bool>,
     // ── Compliance gate (fail-closed; all PoolAdminCap-gated) ──
-    // These per-pool caps + kill switch are layered ON TOP of the shared
-    // `talise::compliance::ComplianceRegistry` (denylist / allowlist / global
-    // pause), which the public legs now screen against via
-    // `talise::compliance::assert_clear_external` in `assert_compliant`. The
-    // gate runs AFTER groth16 verify, so it can only ADD refusals — proof
-    // soundness is untouched.
-    /// Hard kill switch for the public legs (private internal transfers, where
-    /// `public_value == 0` i.e. value == 0, are intentionally NOT gated).
-    paused: bool,
-    /// Max cleartext value for a single deposit leg (0 == no cap).
-    max_deposit: u64,
-    /// Max cleartext value for a single withdraw leg (0 == no cap).
-    max_withdraw: u64,
+    /// Kill switch, as an EXPIRY rather than a flag: the pool is paused while
+    /// `clock.timestamp_ms() < paused_until_ms`. `0` means never paused. See
+    /// `MAX_PAUSE_MS` for why this cannot be open-ended.
+    paused_until_ms: u64,
+    /// Max cleartext value for a single deposit leg.
+    ///
+    /// `none` == deliberately UNLIMITED. It used to be `0 == unlimited`, which
+    /// meant a pool created with defaults and never `set_caps`'d had no cap at
+    /// all while looking, in storage, exactly like a pool whose cap was zero.
+    /// The disabled state is now a different inhabitant of the type from every
+    /// enabled one, and `new` refuses to guess — the caller must choose.
+    max_deposit: Option<u64>,
+    /// Max cleartext value for a single withdraw leg. Same semantics.
+    max_withdraw: Option<u64>,
 }
 
 public struct Registry has key {
     id: UID,
+    /// Operational package generation; see `ShieldedPool.version`.
+    version: u64,
     /// CoinType type-name -> pool address.
     pools: Table<String, address>,
 }
@@ -165,9 +208,12 @@ public struct PoolAdminCap has key, store {
 
 // === Initializer ===
 
-fun init(ctx: &mut TxContext) {
+fun init(otw: SHIELDED_POOL, ctx: &mut TxContext) {
+    // The `Publisher` is what gates `new` — see its doc comment.
+    transfer::public_transfer(package::claim(otw, ctx), ctx.sender());
     transfer::share_object(Registry {
         id: object::new(ctx),
+        version: constants::package_version!(),
         pools: table::new(ctx),
     });
 }
@@ -176,10 +222,31 @@ fun init(ctx: &mut TxContext) {
 
 /// Create a pool for `CoinType`. Returns the pool (caller shares it) and the
 /// `PoolAdminCap` bound to it. One pool per CoinType, enforced via the registry.
+///
+/// ── WHY THIS TAKES A `Publisher` ───────────────────────────────────────────
+/// This used to be `public` and unauthenticated. Creating a pool PERMANENTLY
+/// claims the CoinType's slot in the shared registry (`EPoolAlreadyExists` has
+/// no counterpart that frees it) and mints its `PoolAdminCap`. So anyone could
+/// squat the canonical pool for USDsui — becoming its operator, holding the cap
+/// that sets the relayer policy and the kill switch, and permanently blocking
+/// the real one — for the price of one transaction. Gating on the package
+/// `Publisher` makes pool creation an act of the deployer.
+///
+/// `max_deposit` / `max_withdraw` are REQUIRED and have no default. `none` means
+/// "deliberately unlimited"; `some(v)` requires `v > 0`, because a zero cap
+/// refuses every transaction and is never what a caller means.
 public fun new<CoinType>(
+    publisher: &Publisher,
     registry: &mut Registry,
+    max_deposit: Option<u64>,
+    max_withdraw: Option<u64>,
     ctx: &mut TxContext,
 ): (ShieldedPool<CoinType>, PoolAdminCap) {
+    registry.assert_version();
+    assert!(publisher.from_module<Registry>(), ENotAuthorized);
+    assert_cap_choice(&max_deposit);
+    assert_cap_choice(&max_withdraw);
+
     let id = type_name::with_defining_ids<CoinType>().into_string();
     assert!(!registry.pools.contains(id), EPoolAlreadyExists);
 
@@ -187,13 +254,14 @@ public fun new<CoinType>(
 
     let mut pool = ShieldedPool {
         id: object::new(ctx),
+        version: constants::package_version!(),
         vk: groth16::prepare_verifying_key(&curve, &constants::verifying_key!()),
         curve,
         balance: balance::zero(),
         nullifier_hashes: table::new(ctx),
-        paused: false,
-        max_deposit: 0,
-        max_withdraw: 0,
+        paused_until_ms: 0,
+        max_deposit,
+        max_withdraw,
     };
 
     let pool_address = pool.id.to_address();
@@ -209,7 +277,7 @@ public fun new<CoinType>(
         RelayerPolicy { relayer: @0x0, max_fee: 0 },
     );
 
-    events::new_pool<CoinType>(pool_address);
+    events::new_pool<CoinType>(pool_address, max_deposit, max_withdraw);
 
     let cap = PoolAdminCap { id: object::new(ctx), pool: pool_address };
     (pool, cap)
@@ -221,14 +289,20 @@ public fun share<CoinType>(pool: ShieldedPool<CoinType>) {
 
 /// Unsponsored path: caller supplies the deposit coin directly (deposit /
 /// internal-transfer / withdraw). `hashed_secret` is ZERO in the public inputs.
+///
+/// Returns nothing. A withdrawal now goes to `ext_data.recipient()`, which the
+/// proof commits to — it is no longer handed back to whoever assembled the PTB.
 public fun transact<CoinType>(
     self: &mut ShieldedPool<CoinType>,
     deposit: Coin<CoinType>,
     proof: Proof<CoinType>,
     ext_data: ExtData,
+    clock: &Clock,
     ctx: &mut TxContext,
-): Coin<CoinType> {
-    self.process_transaction(deposit, proof.public_inputs(), proof, ext_data, ctx)
+) {
+    // hashed_secret 0 == no `NoteAccount` bound (`note_account::new` refuses a
+    // zero secret, so zero cannot collide with a real one).
+    self.process_transaction(deposit, 0, proof, ext_data, clock, ctx)
 }
 
 /// Sponsored path: the deposit coin is swept from a `NoteAccount`'s inbox and
@@ -239,39 +313,108 @@ public fun transact_with_account<CoinType>(
     proof: Proof<CoinType>,
     ext_data: ExtData,
     coins: vector<Receiving<Coin<CoinType>>>,
+    clock: &Clock,
     ctx: &mut TxContext,
-): Coin<CoinType> {
+) {
+    // Version FIRST: sweeping the account's inbox is a mutation, and a
+    // superseded package generation should not reach it even though an abort
+    // would roll it back.
+    self.assert_version();
+
+    let hashed_secret = account.hashed_secret();
     let deposit = account.receive(coins, ctx);
-    self.process_transaction(
-        deposit,
-        proof.account_public_inputs(account.hashed_secret()),
-        proof,
-        ext_data,
-        ctx,
-    )
+    self.process_transaction(deposit, hashed_secret, proof, ext_data, clock, ctx)
+}
+
+// === Version seam ===
+
+/// Advance a pool to the running package generation.
+///
+/// Without this the version seam would be a one-way trap: a pool minted by
+/// generation N could never be used by generation N+1. Only moves FORWARD, and
+/// only to the compiled constant, so a wrong build cannot rewind a pool into a
+/// generation whose guards it has already passed.
+public fun migrate<CoinType>(self: &mut ShieldedPool<CoinType>, cap: &PoolAdminCap) {
+    self.assert_cap(cap);
+    assert!(self.version < constants::package_version!(), EWrongVersion);
+    let old = self.version;
+    self.version = constants::package_version!();
+    events::version_migrated<CoinType>(self.id.to_address(), old, self.version);
+}
+
+/// Advance the registry to the running package generation. `Publisher`-gated for
+/// the same reason `new` is — the registry is package-wide state.
+public fun migrate_registry(self: &mut Registry, publisher: &Publisher) {
+    assert!(publisher.from_module<Registry>(), ENotAuthorized);
+    assert!(self.version < constants::package_version!(), EWrongVersion);
+    self.version = constants::package_version!();
 }
 
 // === Compliance admin (PoolAdminCap-gated; fail-closed) ===
 
-/// TODO(phase-2): supersede with `talise::compliance` once wired.
+/// Pause the pool until `until_ms` (absolute, in `Clock` milliseconds).
+///
+/// The window must be in the future and at most `MAX_PAUSE_MS` from now, so the
+/// pool's exit is always reachable — see `MAX_PAUSE_MS`. Re-pausing extends;
+/// `unpause` clears immediately.
 public fun set_paused<CoinType>(
     self: &mut ShieldedPool<CoinType>,
     cap: &PoolAdminCap,
-    paused: bool,
+    clock: &Clock,
+    until_ms: u64,
 ) {
+    self.assert_version();
     self.assert_cap(cap);
-    self.paused = paused;
+
+    let now = clock.timestamp_ms();
+    assert!(until_ms > now, EInvalidPauseWindow);
+    assert!(until_ms - now <= MAX_PAUSE_MS, EInvalidPauseWindow);
+    assert!(until_ms != self.paused_until_ms, EInvalidPauseWindow);
+
+    let old = self.paused_until_ms;
+    self.paused_until_ms = until_ms;
+    events::pause_set<CoinType>(self.id.to_address(), old, until_ms);
 }
 
+/// Lift a pause immediately.
+public fun unpause<CoinType>(self: &mut ShieldedPool<CoinType>, cap: &PoolAdminCap) {
+    self.assert_version();
+    self.assert_cap(cap);
+    assert!(self.paused_until_ms != 0, EInvalidPauseWindow);
+
+    let old = self.paused_until_ms;
+    self.paused_until_ms = 0;
+    events::pause_set<CoinType>(self.id.to_address(), old, 0);
+}
+
+/// Set the per-leg value caps. `none` == deliberately unlimited; `some(v)`
+/// requires `v > 0`.
 public fun set_caps<CoinType>(
     self: &mut ShieldedPool<CoinType>,
     cap: &PoolAdminCap,
-    max_deposit: u64,
-    max_withdraw: u64,
+    max_deposit: Option<u64>,
+    max_withdraw: Option<u64>,
 ) {
+    self.assert_version();
     self.assert_cap(cap);
+    assert_cap_choice(&max_deposit);
+    assert_cap_choice(&max_withdraw);
+    assert!(
+        max_deposit != self.max_deposit || max_withdraw != self.max_withdraw,
+        EInvalidCap,
+    );
+
+    let old_deposit = self.max_deposit;
+    let old_withdraw = self.max_withdraw;
     self.max_deposit = max_deposit;
     self.max_withdraw = max_withdraw;
+    events::caps_set<CoinType>(
+        self.id.to_address(),
+        old_deposit,
+        old_withdraw,
+        max_deposit,
+        max_withdraw,
+    );
 }
 
 /// Name the ONE relayer allowed to charge a fee, and its absolute per-tx cap.
@@ -287,15 +430,16 @@ public fun set_relayer_policy<CoinType>(
     relayer: address,
     max_fee: u64,
 ) {
+    self.assert_version();
     self.assert_cap(cap);
 
     let key = RelayerPolicyKey();
     if (df::exists_with_type<RelayerPolicyKey, RelayerPolicy>(&self.id, key)) {
         let policy: &mut RelayerPolicy = df::borrow_mut(&mut self.id, key);
+        assert!(policy.relayer != relayer || policy.max_fee != max_fee, EInvalidCap);
         policy.relayer = relayer;
         policy.max_fee = max_fee;
     } else {
-        // Pool minted by a pre-Phase-0 package: install the field now.
         df::add(&mut self.id, key, RelayerPolicy { relayer, max_fee });
     };
 
@@ -326,7 +470,24 @@ public fun balance_value<CoinType>(self: &ShieldedPool<CoinType>): u64 {
     self.balance.value()
 }
 
-public fun is_paused<CoinType>(self: &ShieldedPool<CoinType>): bool { self.paused }
+public fun version<CoinType>(self: &ShieldedPool<CoinType>): u64 { self.version }
+
+public fun registry_version(self: &Registry): u64 { self.version }
+
+/// Is the pool paused RIGHT NOW? A pause is an expiry, so this needs the clock.
+public fun is_paused<CoinType>(self: &ShieldedPool<CoinType>, clock: &Clock): bool {
+    clock.timestamp_ms() < self.paused_until_ms
+}
+
+public fun paused_until_ms<CoinType>(self: &ShieldedPool<CoinType>): u64 {
+    self.paused_until_ms
+}
+
+public fun max_pause_ms(): u64 { MAX_PAUSE_MS }
+
+public fun caps<CoinType>(self: &ShieldedPool<CoinType>): (Option<u64>, Option<u64>) {
+    (self.max_deposit, self.max_withdraw)
+}
 
 /// `(official_relayer, max_fee)`. `(@0x0, _)` or `(_, 0)` means fees are CLOSED.
 public fun relayer_policy<CoinType>(self: &ShieldedPool<CoinType>): (address, u64) {
@@ -345,11 +506,32 @@ public fun pool_address<CoinType>(registry: &Registry): Option<address> {
 
 // === Private Functions ===
 
+// (0) the operational version seam. Asserted before anything else so a
+// superseded package generation cannot reach any guard, let alone any mutation.
+fun assert_version<CoinType>(self: &ShieldedPool<CoinType>) {
+    assert!(self.version == constants::package_version!(), EWrongVersion);
+}
+
+fun assert_registry_version(self: &Registry) {
+    assert!(self.version == constants::package_version!(), EWrongVersion);
+}
+
+/// `none` (unlimited) is fine; `some(0)` is not. A zero cap refuses every
+/// transaction on that leg, which is a pause wearing a cap's clothes.
+fun assert_cap_choice(cap: &Option<u64>) {
+    cap.do_ref!(|v| assert!(*v > 0, EInvalidCap));
+}
+
 fun assert_cap<CoinType>(self: &ShieldedPool<CoinType>, cap: &PoolAdminCap) {
     assert!(cap.pool == self.id.to_address(), EInvalidPool);
 }
 
 // (1) anti cross-pool replay — fatal.
+//
+// Public input 0 (`context`) already binds the pool cryptographically, so this
+// is not the only line of defence. It is kept because it is cheap, runs first,
+// and fails with a NAMED code: without it a cross-pool replay would surface as a
+// generic `EInvalidProof` and be indistinguishable from a malformed proof.
 fun assert_pool<CoinType>(self: &ShieldedPool<CoinType>, pool: address) {
     assert!(pool == self.id.to_address(), EInvalidPool);
 }
@@ -360,7 +542,7 @@ fun assert_root_is_known<CoinType>(self: &ShieldedPool<CoinType>, root: u256) {
 }
 
 // (4) the proof's public delta must equal the cleartext ext-data delta — fatal.
-fun assert_public_value<CoinType>(proof: Proof<CoinType>, ext_data: ExtData) {
+fun assert_public_value<CoinType>(proof: Proof<CoinType>, ext_data: &ExtData) {
     assert!(
         proof.public_value() == ext_data.public_value(),
         EInvalidPublicValue,
@@ -374,14 +556,12 @@ fun assert_public_value<CoinType>(proof: Proof<CoinType>, ext_data: ExtData) {
 // refusals. Placing it before step 4 also removes a latent u64 underflow —
 // `ext_data.public_value()` computes `value - relayer_fee` on the deposit leg.
 //
-// ASSUMPTION BEING RELIED ON: `ext_data.public_value()` is the ONLY place the
-// fee can enter the proof's public inputs, and it does so only on the deposit
-// leg (`value - fee`). On the withdraw leg the fee is carved OUT of `value`
-// (the recipient gets `value - fee`), so the pool's total outflow is `value`
-// either way. The fee is therefore *bounded by* a proof-committed quantity on
-// both public legs, and must be exactly zero on the private leg where no such
-// quantity exists. Everything below enforces precisely that.
-fun assert_relayer_fee<CoinType>(self: &ShieldedPool<CoinType>, ext_data: ExtData) {
+// NOTE ON WHAT CHANGED: the fee is now ALSO committed to by the proof (it is a
+// field of the ExtData that public input 0 hashes), so a relayer can no longer
+// raise it after the fact — the proof simply stops verifying. These bounds
+// remain as the policy layer: they constrain what a fee may be even when the
+// user and the relayer agree on it.
+fun assert_relayer_fee<CoinType>(self: &ShieldedPool<CoinType>, ext_data: &ExtData) {
     let fee = ext_data.relayer_fee();
     if (fee == 0) return; // nothing is paid, so nothing needs bounding.
 
@@ -421,53 +601,48 @@ fun assert_relayer_fee<CoinType>(self: &ShieldedPool<CoinType>, ext_data: ExtDat
 }
 
 // (7) compliance gate — runs AFTER verify, can only ADD refusals. Internal
-// transfers (value == 0) are COMPLIANCE-ungated (no cap / no screening) by
-// design, but the kill switch below applies to them too. Fail-closed.
+// transfers (value == 0) are cap-ungated by design, but the kill switch below
+// applies to them too. Fail-closed.
 //
-// registry: on a deposit leg it is the deposit sender; on a withdraw leg it is
-// the withdraw recipient/submitter. Both are `ctx.sender()` here — the only
-// on-chain identity bound to a `transact` PTB (the relayer pre-screens the exit
-// address off-chain; ExtData carries no recipient field by design).
+// WHAT THIS IS NOT: there is no denylist, no allowlist, and no sanctions
+// screening here. The module header used to claim otherwise. It is a bounded
+// operator kill switch plus two per-leg value caps, and nothing else.
 fun assert_compliant<CoinType>(
     self: &ShieldedPool<CoinType>,
-    ext_data: ExtData,
+    ext_data: &ExtData,
+    clock: &Clock,
 ) {
-    // Per-pool kill switch (operator-controlled). PHASE-0 FIX: this is asserted
-    // FIRST, above the `value == 0` early return, so it covers EVERY leg
-    // including the private internal transfer. Before Phase 0 it sat below the
-    // return, which meant `set_paused` did not stop an internal transfer at all
-    // — and therefore could not stop the F-1 drain, which rode on exactly that
-    // leg. Pausing always applies; only the cleartext COMPLIANCE screening
-    // below is skipped for the private leg.
-    assert!(!self.paused, EComplianceRefused);
+    // Per-pool kill switch. Asserted FIRST, above the `value == 0` early return,
+    // so it covers EVERY leg including the private internal transfer — the leg
+    // the F-1 drain rode on. Bounded by `MAX_PAUSE_MS`, so it always lapses.
+    assert!(!self.is_paused(clock), EComplianceRefused);
 
     let value = ext_data.value();
-    if (value == 0) return; // private internal transfer — ungated by design.
+    if (value == 0) return; // private internal transfer — cap-ungated by design.
 
-    // Shared on-chain enforcement floor: global pause + denylist + (optional)
-    // allowlist on the public-leg party. Cross-package call into `talise`.
-
+    // `none` == deliberately unlimited, so an absent cap enforces nothing. This
+    // is safe ONLY because `new` refuses to pick for the caller and `set_caps`
+    // refuses `some(0)`: the unlimited state can no longer be reached by
+    // accident, which is what `0 == unlimited` allowed.
     if (ext_data.value_sign()) {
-        // deposit leg
-        if (self.max_deposit > 0)
-            assert!(value <= self.max_deposit, EComplianceRefused);
+        self.max_deposit.do_ref!(|cap| assert!(value <= *cap, EComplianceRefused));
     } else {
-        // withdraw leg
-        if (self.max_withdraw > 0)
-            assert!(value <= self.max_withdraw, EComplianceRefused);
+        self.max_withdraw.do_ref!(|cap| assert!(value <= *cap, EComplianceRefused));
     };
-    // TODO(phase-2): optional KYC'd-recipient tier registry + viewing-key
-    // disclosure here (needs the net-new on-chain KYC-tier registry).
 }
 
 fun process_transaction<CoinType>(
     self: &mut ShieldedPool<CoinType>,
     deposit: Coin<CoinType>,
-    public_inputs: PublicProofInputs,
+    hashed_secret: u256,
     proof: Proof<CoinType>,
     ext_data: ExtData,
+    clock: &Clock,
     ctx: &mut TxContext,
-): Coin<CoinType> {
+) {
+    // 0. package version (fatal)
+    self.assert_version();
+
     // 1. pool-address bind (fatal)
     self.assert_pool(proof.pool());
 
@@ -478,40 +653,67 @@ fun process_transaction<CoinType>(
     ext_data.assert_relayer(ctx);
 
     // 3b. relayer-fee policy (F-1). Cleartext-only; ADDS refusals only.
-    self.assert_relayer_fee(ext_data);
+    self.assert_relayer_fee(&ext_data);
+
+    // 3c. recipient shape. A withdraw MUST name a destination (step 8 sends the
+    //     coin there, and @0x0 would burn it); every other leg must not.
+    ext_data.assert_recipient();
 
     // 4. public-value tie (fatal)
-    proof.assert_public_value(ext_data);
+    proof.assert_public_value(&ext_data);
 
-    // 5. nullifier-unspent
-    proof.input_nullifiers().do!(|nullifier| {
+    // 5. nullifier-unspent.
+    //
+    //    The two nullifiers are checked against the spent set AND against each
+    //    other. Without the second check, `n0 == n1` slipped past this guard and
+    //    died at step 9's second `Table::add` with a raw framework abort instead
+    //    of a named one — a double-spend-within-one-transaction reported as an
+    //    internal error. (The circuit also enforces `null0 != null1`, so this is
+    //    defence in depth against a verifying key that does not.)
+    let nullifiers = proof.input_nullifiers();
+    assert!(nullifiers[0] != nullifiers[1], EDuplicateNullifier);
+    nullifiers.do!(|nullifier| {
         assert!(!self.is_nullifier_spent(nullifier), ENullifierAlreadySpent);
     });
 
-    // 6. groth16 verify (soundness)
+    // 6. groth16 verify (soundness).
+    //
+    //    The public inputs are assembled HERE, at the point of use and after
+    //    every cheap cleartext guard has passed, from THIS ExtData. Slot 0 is
+    //    `poseidon_bn254([pool_field, ext_data.hash()])`, so this single call now
+    //    also enforces that the proof was made for this recipient, this relayer
+    //    and this fee — not merely for this value delta.
+    let public_inputs = proof.public_inputs(&ext_data, hashed_secret);
     assert!(
         self.curve.verify_groth16_proof(&self.vk, &public_inputs, &proof.points()),
         EInvalidProof,
     );
 
     // 7. compliance gate (AFTER verify — can only ADD refusals)
-    self.assert_compliant(ext_data);
+    self.assert_compliant(&ext_data, clock);
 
     // 8. coin move
     let balance_before = self.balance.value();
     let ext_value = ext_data.value();
+    let is_deposit = ext_data.value_sign() && ext_value > 0;
 
-    if (ext_data.value_sign() && ext_value > 0)
-        assert!(deposit.value() == ext_value, EInvalidDepositValue);
-
-    let recipient_coin = if (!ext_data.value_sign() && ext_value > 0)
-        self.balance.split(ext_value - ext_data.relayer_fee()).into_coin(ctx)
-    else coin::zero<CoinType>(ctx);
-
+    // The supplied coin must be exactly the deposit leg's value, and exactly
+    // zero on every other leg. (Previously an unexpected coin on a withdraw leg
+    // was silently absorbed and only caught by step 12's arithmetic.)
+    assert!(deposit.value() == if (is_deposit) ext_value else 0, EInvalidDepositValue);
     self.balance.join(deposit.into_balance());
 
+    if (!ext_data.value_sign() && ext_value > 0) {
+        // THE WITHDRAWAL. It goes to the address the proof committed to — not
+        // back to the PTB caller, which is what made a proof a bearer instrument.
+        transfer::public_transfer(
+            self.balance.split(ext_value - ext_data.relayer_fee()).into_coin(ctx),
+            ext_data.recipient(),
+        );
+    };
+
     // 9. write nullifiers (+ events)
-    proof.input_nullifiers().do!(|nullifier| {
+    nullifiers.do!(|nullifier| {
         self.nullifier_hashes.add(nullifier, true);
         events::nullifier_spent<CoinType>(nullifier);
     });
@@ -533,9 +735,7 @@ fun process_transaction<CoinType>(
         );
 
     // 12. value-conservation invariant (fatal)
-    assert_value_conserved(balance_before, self.balance.value(), ext_data);
-
-    recipient_coin
+    assert_value_conserved(balance_before, self.balance.value(), &ext_data);
 }
 
 /// (12) THE POOL-BALANCE INVARIANT, checked rather than assumed.
@@ -559,7 +759,7 @@ fun process_transaction<CoinType>(
 /// `before + value` is checked arithmetic: an overflow aborts, which is the
 /// correct outcome (abort rather than pay). `value - relayer_fee` cannot
 /// underflow because step 3b enforced `relayer_fee <= value`.
-fun assert_value_conserved(before: u64, after: u64, ext_data: ExtData) {
+fun assert_value_conserved(before: u64, after: u64, ext_data: &ExtData) {
     if (ext_data.value_sign()) {
         assert!(
             after == before + ext_data.value() - ext_data.relayer_fee(),
@@ -571,9 +771,8 @@ fun assert_value_conserved(before: u64, after: u64, ext_data: ExtData) {
 }
 
 /// The pool's `RelayerPolicy`, or the CLOSED zero value if the dynamic field is
-/// absent. Absence means the pool was minted by a pre-Phase-0 package; reading
-/// it as `(@0x0, 0)` makes such a pool refuse every fee, which is the
-/// fail-closed answer.
+/// absent. Reading absence as `(@0x0, 0)` makes such a pool refuse every fee,
+/// which is the fail-closed answer.
 fun relayer_policy_or_closed<CoinType>(self: &ShieldedPool<CoinType>): RelayerPolicy {
     let key = RelayerPolicyKey();
     if (df::exists_with_type<RelayerPolicyKey, RelayerPolicy>(&self.id, key))
@@ -592,11 +791,12 @@ fun merkle_tree_mut<CoinType>(self: &mut ShieldedPool<CoinType>): &mut MerkleTre
 // === Aliases ===
 
 use fun assert_public_value as Proof.assert_public_value;
+use fun assert_registry_version as Registry.assert_version;
 
 // === Test-only ===
 
 #[test_only]
-public fun test_init(ctx: &mut TxContext) { init(ctx) }
+public fun test_init(ctx: &mut TxContext) { init(SHIELDED_POOL {}, ctx) }
 
 /// Mint a `PoolAdminCap` bound to an ARBITRARY address, so tests can prove that
 /// a cap for another pool cannot configure this one.
@@ -609,4 +809,10 @@ public fun test_admin_cap(pool: address, ctx: &mut TxContext): PoolAdminCap {
 public fun test_burn_admin_cap(cap: PoolAdminCap) {
     let PoolAdminCap { id, .. } = cap;
     id.delete();
+}
+
+/// Force a pool onto a stale generation so the version seam can be tested.
+#[test_only]
+public fun test_set_version<CoinType>(self: &mut ShieldedPool<CoinType>, version: u64) {
+    self.version = version;
 }

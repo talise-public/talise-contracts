@@ -45,6 +45,9 @@ const ENoClaimCondition: u64 = 309; // create with neither a binding nor a hashl
 const ERecipientNotBound: u64 = 310; // claim recipient ≠ the address the cheque is bound to
 const EBadSecret: u64 = 311; // hashlock preimage mismatch / malformed digest
 const ENotExpired: u64 = 312; // permissionless reclaim attempted before expiry
+// v3 hardening. APPEND-ONLY: 300-312 are already mapped by shipped clients.
+const EZeroRecipient: u64 = 313; // cheque bound to @0x0 — unclaimable by anyone
+const ENoOpTransition: u64 = 314; // setter called with the value already set
 
 // ───────────────────────────────────────────────────────────────────
 // Objects
@@ -114,6 +117,10 @@ public struct ChequeReclaimed has copy, drop {
 public struct WorkerAdded has copy, drop { worker: address }
 public struct WorkerRemoved has copy, drop { worker: address }
 
+/// The registry-wide kill switch flipping. Previously this transition left no
+/// trace at all, so an indexer could not tell a quiet period from a halt.
+public struct RegistryPauseChanged has copy, drop { paused: bool }
+
 // ───────────────────────────────────────────────────────────────────
 // Bootstrap
 
@@ -152,9 +159,14 @@ public fun remove_worker(
     event::emit(WorkerRemoved { worker });
 }
 
-/// Admin: global kill switch (halts ALL worker claims).
+/// Admin: global kill switch (halts ALL worker claims and blocks new
+/// funding). Rejects a no-op so every emitted transition is a real one.
 public fun set_paused(registry: &mut ChequeRegistry, _cap: &ChequeAdminCap, paused: bool) {
+    assert!(paused != registry.paused, ENoOpTransition);
+
     registry.paused = paused;
+
+    event::emit(RegistryPauseChanged { paused });
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -185,6 +197,12 @@ public fun create<T>(
     clock: &Clock,
     ctx: &mut TxContext,
 ): ID {
+    // A paused registry cannot `claim`, so accepting new funding into it would
+    // mean taking custody of money the contract has told itself not to deliver.
+    // The exits (`reclaim`, `reclaim_expired`) stay ungated on purpose: a kill
+    // switch must never trap funds already escrowed.
+    assert!(!registry.paused, ERegistryPaused);
+
     let amount = balance::value(&funds);
     assert!(amount > 0, EZeroAmount);
     // Expiry must be in the future relative to creation, otherwise the
@@ -192,6 +210,11 @@ public fun create<T>(
     assert!(expiry_ms > clock.timestamp_ms(), EBadExpiry);
     // v2: refuse a condition-less cheque (no binding AND no hashlock).
     assert!(bound_recipient.is_some() || hashlock.is_some(), ENoClaimCondition);
+    // Binding to @0x0 is not a binding: no key can ever sign for it, so
+    // `claim` could never satisfy the check and the funds sit until expiry.
+    if (bound_recipient.is_some()) {
+        assert!(*bound_recipient.borrow() != @0x0, EZeroRecipient);
+    };
     // A hashlock, when present, must be a well-formed sha2-256 digest (32 bytes)
     // — otherwise it could never be satisfied and the funds would be stranded
     // until expiry.

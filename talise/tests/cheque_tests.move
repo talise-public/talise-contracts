@@ -17,6 +17,11 @@
 ///     after-expiry ANYONE returns the funds to the creator; post-claim aborts
 ///   • worker add/remove
 ///
+/// v3 hardening:
+///   • binding to @0x0 is rejected at create (unclaimable by construction)
+///   • a paused registry blocks new funding but never blocks `reclaim`
+///   • set_paused rejects a no-op so every emitted transition is real
+///
 /// Dummy coin type `T = SUI` via `coin::mint_for_testing` → `into_balance`.
 #[test_only]
 module talise::cheque_tests;
@@ -598,6 +603,96 @@ fun add_worker_twice_aborts() {
     let mut reg = ts::take_shared<ChequeRegistry>(&scenario);
     cheque::add_worker(&mut reg, &cap, WORKER);
     cheque::add_worker(&mut reg, &cap, WORKER);
+    ts::return_shared(reg);
+    ts::return_to_sender(&scenario, cap);
+    ts::end(scenario);
+}
+
+// ───────────────────────────────────────────────────────────────────
+// v3 hardening: zero-address binding, paused-registry funding gate,
+// no-op kill-switch transitions
+
+#[test, expected_failure(abort_code = cheque::EZeroRecipient)]
+fun create_rejects_binding_to_the_zero_address() {
+    // Binding to @0x0 is not a binding: no key can sign for it, so `claim`
+    // could never satisfy the check and the funds sit until expiry.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, CREATOR);
+    let mut reg = ts::take_shared<ChequeRegistry>(&scenario);
+    let c = clock::create_for_testing(ts::ctx(&mut scenario));
+    let funds = coin::mint_for_testing<SUI>(AMOUNT, ts::ctx(&mut scenario)).into_balance();
+    let _cid = cheque::create<SUI>(
+        &mut reg,
+        funds,
+        EXPIRY,
+        option::some(@0x0),
+        option::none(),
+        &c,
+        ts::ctx(&mut scenario),
+    );
+    clock::destroy_for_testing(c);
+    ts::return_shared(reg);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = cheque::ERegistryPaused)]
+fun paused_registry_blocks_new_funding() {
+    // A paused registry cannot `claim`, so it must not keep taking custody of
+    // money it has told itself not to deliver.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    {
+        let cap = ts::take_from_sender<ChequeAdminCap>(&scenario);
+        let mut reg = ts::take_shared<ChequeRegistry>(&scenario);
+        cheque::set_paused(&mut reg, &cap, true);
+        ts::return_shared(reg);
+        ts::return_to_sender(&scenario, cap);
+    };
+
+    let _cid = fund_bound(&mut scenario, CLAIMER);
+    ts::end(scenario);
+}
+
+#[test]
+fun reclaim_still_works_while_the_registry_is_paused() {
+    // The exits stay ungated: a kill switch must never trap escrowed funds.
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+    let cid = fund_bound(&mut scenario, CLAIMER);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    {
+        let cap = ts::take_from_sender<ChequeAdminCap>(&scenario);
+        let mut reg = ts::take_shared<ChequeRegistry>(&scenario);
+        cheque::set_paused(&mut reg, &cap, true);
+        ts::return_shared(reg);
+        ts::return_to_sender(&scenario, cap);
+    };
+
+    ts::next_tx(&mut scenario, CREATOR);
+    let mut ch = ts::take_shared_by_id<Cheque<SUI>>(&scenario, cid);
+    let c = clock::create_for_testing(ts::ctx(&mut scenario));
+    let back = cheque::reclaim<SUI>(&mut ch, &c, ts::ctx(&mut scenario));
+    assert_eq!(back.value(), AMOUNT);
+    coin::burn_for_testing(back);
+    clock::destroy_for_testing(c);
+    ts::return_shared(ch);
+    ts::end(scenario);
+}
+
+#[test, expected_failure(abort_code = cheque::ENoOpTransition)]
+fun set_paused_rejects_a_no_op() {
+    let mut scenario = ts::begin(PUBLISHER);
+    setup_registry(&mut scenario);
+
+    ts::next_tx(&mut scenario, PUBLISHER);
+    let cap = ts::take_from_sender<ChequeAdminCap>(&scenario);
+    let mut reg = ts::take_shared<ChequeRegistry>(&scenario);
+    cheque::set_paused(&mut reg, &cap, false); // already false
     ts::return_shared(reg);
     ts::return_to_sender(&scenario, cap);
     ts::end(scenario);

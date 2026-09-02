@@ -98,3 +98,51 @@ fun denied_recipient_aborts_whole_batch() {
     ts::return_shared(comp);
     ts::end(s);
 }
+
+#[test, expected_failure(abort_code = batch_pay::EZeroLeg)]
+fun zero_leg_aborts() {
+    // A zero leg created an empty Coin object at the recipient — real storage
+    // cost, no value — and still counted toward `BatchDisbursed.count`, so the
+    // reconciliation anchor disagreed with the money that actually moved.
+    let mut s = ts::begin(PUBLISHER);
+    setup(&mut s);
+    ts::next_tx(&mut s, PAYER);
+    let comp = ts::take_shared<ComplianceRegistry>(&s);
+    let funds = coin::mint_for_testing<SUI>(5_000_000, ts::ctx(&mut s));
+    batch_pay::pay_many<SUI>(funds, &comp, vector[ALICE, BOB], vector[5_000_000, 0], b"b", ts::ctx(&mut s));
+    ts::return_shared(comp);
+    ts::end(s);
+}
+
+#[test, expected_failure(abort_code = batch_pay::EZeroRecipient)]
+fun zero_address_recipient_aborts() {
+    let mut s = ts::begin(PUBLISHER);
+    setup(&mut s);
+    ts::next_tx(&mut s, PAYER);
+    let comp = ts::take_shared<ComplianceRegistry>(&s);
+    let funds = coin::mint_for_testing<SUI>(5_000_000, ts::ctx(&mut s));
+    batch_pay::pay_many<SUI>(funds, &comp, vector[ALICE, @0x0], vector[3_000_000, 2_000_000], b"b", ts::ctx(&mut s));
+    ts::return_shared(comp);
+    ts::end(s);
+}
+
+#[test, expected_failure(abort_code = compliance::EDenied)]
+fun denied_payer_cannot_originate_a_batch() {
+    // Screening only recipients let a denied address keep originating payroll.
+    let mut s = ts::begin(PUBLISHER);
+    setup(&mut s);
+    ts::next_tx(&mut s, PUBLISHER);
+    {
+        let cap = ts::take_from_sender<ComplianceAdminCap>(&s);
+        let mut comp = ts::take_shared<ComplianceRegistry>(&s);
+        compliance::deny(&mut comp, &cap, PAYER);
+        ts::return_shared(comp);
+        ts::return_to_sender(&s, cap);
+    };
+    ts::next_tx(&mut s, PAYER);
+    let comp = ts::take_shared<ComplianceRegistry>(&s);
+    let funds = coin::mint_for_testing<SUI>(5_000_000, ts::ctx(&mut s));
+    batch_pay::pay_many<SUI>(funds, &comp, vector[ALICE, BOB], vector[3_000_000, 2_000_000], b"b", ts::ctx(&mut s));
+    ts::return_shared(comp);
+    ts::end(s);
+}

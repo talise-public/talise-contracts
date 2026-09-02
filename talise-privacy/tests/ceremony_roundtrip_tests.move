@@ -44,20 +44,32 @@ use talise_privacy::constants;
 /// The shipped VK after `arkworks → snarkjs verification_key.json → arkworks`.
 /// Asserted below to be byte-identical to `constants::verifying_key!()`.
 const VK_ROUNDTRIPPED: vector<u8> =
-    x"0400f07bc59c5d8eea2d649783a55fcbc64dd793fa1d102e87bb7872bf7fc6853adb445f837298fe2cdc8f935f1658612acec5d538831b9a6542412bbf36321ff5acd09efdf65b13e029ed3b8b3f5a6ebe1b68c12c0c847918db75267527e5a87a0201288a0d169552021541b9ffd92e959ad3dac3e8a21608369684683ae512a1868d2f05c002d9fc6dd1d61d6741a4c262970b896abbda2ee5c8c8b28085ac7226a2ac22840639b823f79dc682d2ffbabf053562c44c018e5c3326e1ca3e04703e766fdc2aeaade5b3d890979bb2b27e9fed88542f9e0e12597e697624309d09000000000000008ff673d2e70b20cf402f0eb3ac0c2c5b29acacacde983fdf16ae05d0e390b512de33cdb8f0886968fd89b590b0674679306803af6e8ee1a6ea595da51918122c81b949bd05f397ccec60a1a10c3fb7c7e9fb26c654654b7595b157249bd4439729479f9487d16c5590dbd6c9d5e6f25ec46ceabc3ae9af3b4101b7f132c40f233dd7031fdb1257e7a66b7bd72d7982913efc556c0782faf2a026b9855591f383e223ccce2f9cc47c2e85ba4c0223d3442cfea04104d3b48014da37aa19b57306cd18602b8c1955902007e772e70eac9fd19b9e520b3e54bb37015f8309d0e922883762fc1fc4aa8956e1c5f7b352db26b5f46996df5baf69100adaad7e9d7118cb4ae1fbbed3ea13f96779f1be6fb248ba5622afb4ebc92bcdf93f62c72a4b14";
+    x"97aab36c19591c491ab79f25dbd92c93779279d3c80a2074a37c4ccecb8d2514865e420f7ee8505aaede673c1d1ae432a0c66177e45b48c8fbb35ad90e90422a423194ae9359de1dbb4107a90bb7c1485f0e3aadf45f721880ef1b07034510ac82085d05485c150576d8645fcf9b653a51e2174cd785130d826c367067a27c2397746a28200c9ffdfc21415490ea028ff833b6b7cd4f5096dff7094bcff65b030430520c7b267b1f0a1dfd922ed68cb0febe3d0c48038bdf7d7c0c4a1c83080e9e2296125ba342d47ca41444c62e1660cc223b76a10178ed290af07aadcc909c0900000000000000c8189d69d1193e54dad595ee8b185fb9385221eb44d250d4e80e6560570b0299c6406a4f1d55ecb354de527fc0e94aff81a3a0f9b363c125a37f78e67272a2a35e306afca7aec3b1bae82cc578743b4120b3171b64b50b6d118f15edd6105827997f92324b98c20b21f7841a01b5c0b5bf336954c081725cd4f24f1c5d31052ec8e79b5d7885ec6589f910f229bbc54911cb1782eb6f60279a565a0b1e11cc2bb22e1f7b5aa6f6c49995ddc32ecce1fa31585034fdec52ffbcb82212eabc0590a9b81bc3aefdd5ea9b6e206c14c8b635c4e667ad6274bb01bbb1ae6c16dc7b85521f96838fddf02161a205e79e1db475cb6ee91fbbae9e4ea44d1e0412bcdb0666362d6ab8599e48a49018249a2f9f9abd4a29d20afa6950b187b8ff0fcaca92";
 
-/// A REAL deposit proof (1000 = 600 + 400, pool 0x1, root 0) produced by the
-/// proving key that ships to browsers (`web/public/shield/proving_key.bin`),
-/// whose embedded VK the harness checks equals `constants::verifying_key!()`.
-/// 128 bytes: A(32) ‖ B(64) ‖ C(32), arkworks-compressed.
+/// A REAL deposit proof (1000 = 600 + 400, pool 0x1, root 0) produced by
+/// `circuit/keys/proving_key.bin`, whose embedded VK the harness checks equals
+/// `constants::verifying_key!()`. 128 bytes: A(32) ‖ B(64) ‖ C(32),
+/// arkworks-compressed.
+///
+/// NOTE: it used to be generated from `web/public/shield/proving_key.bin`, the
+/// key that ships to browsers. That file belongs to the web app, is NOT part of
+/// this package, and is STALE after the Phase-1 constraint-system change — it
+/// must be replaced with the regenerated key before the browser prover can make
+/// a proof this VK accepts. Pointing this fixture at the in-repo key keeps the
+/// package self-consistent instead of silently depending on a file nobody here
+/// can update.
 const PROOF: vector<u8> =
-    x"eca0a440ff006d5810b643a0041f58a5725596cb36573c59c6f93bd58e5dc0a8967ec366bfe57a6cc44de3d6b8f8627e9fd3a9f9eba748c7b3f3ae792b5d781ce13973cfccfe318a21b4049b22dbdb147102dc4b9e81e234dcfdc80578c7e087490e101b5be0141ea53fec93f4ee243a4215a5fbe608603d287878f02a08790a";
+    x"a890e6060faa10fee865d4509ebb541147ba3fdf7ddd8858d2b7a3b0afc8c5a4d950a796a7969b67d23f6f8c4e418f4fc6a19310c03c381bea7ee4510242f41fa02fed968e3cb966d555687bff00356f6f2019363b842d78833668d56b2a582b09b8597f331fcb641a999908a33905c355c6fc8b3ccacc4e5778eba44fcdde07";
 
 /// 8 × 32-byte little-endian field elements, in the fixed order
-/// [pool, root, public_value, null0, null1, comm0, comm1, hashed_secret].
+/// [context, root, public_value, null0, null1, comm0, comm1, hashed_secret].
 /// public_value == 0x3e8 == 1000; hashed_secret == 0 (unsponsored `transact`).
+///
+/// Slot 0 is no longer the bare pool field (which for pool `0x1` was a literal
+/// `01 00 00 ...`). It is `Poseidon2(pool_field, ext_data_hash)` — the Phase-1
+/// binding, visible here as a full-width hash.
 const PUBLIC_INPUTS: vector<u8> =
-    x"01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e80300000000000000000000000000000000000000000000000000000000000068b59b5fc66d054e1d339dce435e50b8e1525d7c0b30c34bdaa67a3c7bc23425e768d3af10f791ea50d1cbc9ffd770ef6805ce05e748d6d571f98665dd99600ff7a09a217f9c58811c8a03387e65e5a56e0675b7f6bd4656be6144c68495de2c935e2af009e2e7403f54ca670f378eaa4b36aa8ab6ee3e4bec57af64172f34050000000000000000000000000000000000000000000000000000000000000000";
+    x"1f7336218717b09dd175720e2fe027bb1e790c14637a8d8caa88c94123a974270000000000000000000000000000000000000000000000000000000000000000e80300000000000000000000000000000000000000000000000000000000000068b59b5fc66d054e1d339dce435e50b8e1525d7c0b30c34bdaa67a3c7bc23425e768d3af10f791ea50d1cbc9ffd770ef6805ce05e748d6d571f98665dd99600ff7a09a217f9c58811c8a03387e65e5a56e0675b7f6bd4656be6144c68495de2c935e2af009e2e7403f54ca670f378eaa4b36aa8ab6ee3e4bec57af64172f34050000000000000000000000000000000000000000000000000000000000000000";
 
 /// THE ROUND-TRIP IS LOSSLESS. If the snarkjs JSON representation dropped or
 /// reordered anything — field-element endianness, G1 point compression, the Fq2

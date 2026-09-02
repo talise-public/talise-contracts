@@ -34,6 +34,25 @@ public struct ReceiptMinted has copy, drop {
     ts_ms: u64,
 }
 
+/// The coin type a receipt actually attests to.
+///
+/// `PaymentReceipt.asset` is a free-form `String` the caller chooses, and the
+/// Display template renders the object as "On-chain proof of a Talise
+/// payment" — so anyone can send a worthless coin, label it `"USDC"`, and
+/// hand out a receipt that a wallet presents as proof of a real dollar
+/// payment. `coin_type` is `type_name::with_defining_ids<T>()` for the coin
+/// that was actually transferred: it names the defining package, so it cannot
+/// be spoofed by anything short of publishing that package.
+///
+/// Emitted alongside `ReceiptMinted` rather than replacing it — an already
+/// published payload's fields cannot change, and existing indexers must keep
+/// working. Consumers should join on `receipt_id` and treat `asset` as an
+/// unverified label whenever no `ReceiptTypeAttested` accompanies it.
+public struct ReceiptTypeAttested has copy, drop {
+    receipt_id: ID,
+    coin_type: String,
+}
+
 fun init(otw: RECEIPT, ctx: &mut TxContext) {
     let publisher = package::claim(otw, ctx);
 
@@ -92,6 +111,32 @@ public(package) fun mint(
         asset,
         ts_ms,
     });
+    r
+}
+
+/// Mint a receipt for a transfer of `T` and attest the coin type on chain.
+///
+/// Same object and same `ReceiptMinted` event as `mint`, plus a
+/// `ReceiptTypeAttested` naming the coin's defining type. `T` is the coin the
+/// caller is actually moving, so the attestation is only as good as the call
+/// site — which is why this is `public(package)` and `talise::send::send_v2`
+/// derives `T` from the `Coin<T>` it transfers in the same call.
+public(package) fun mint_v2<T>(
+    from: address,
+    to: address,
+    amount: u64,
+    asset: String,
+    memo: String,
+    ts_ms: u64,
+    ctx: &mut TxContext,
+): PaymentReceipt {
+    let r = mint(from, to, amount, asset, memo, ts_ms, ctx);
+
+    event::emit(ReceiptTypeAttested {
+        receipt_id: object::id(&r),
+        coin_type: std::type_name::with_defining_ids<T>().into_string().to_string(),
+    });
+
     r
 }
 
