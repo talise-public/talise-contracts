@@ -86,7 +86,8 @@ fun bootstrap_sets_admin_and_initial_worker() {
     assert!(!auto_swap::v2_paused(&r));
     assert_eq!(auto_swap::v2_admin_transfer_delay_ms(&r), DEFAULT_DELAY);
     let workers = auto_swap::v2_workers(&r);
-    assert!(std::vector::contains(workers, &PUBLISHER));
+    let publisher = PUBLISHER;
+    assert!(std::vector::contains(workers, &publisher));
     ts::return_shared(r);
     ts::end(scenario);
 }
@@ -104,16 +105,19 @@ fun grant_and_revoke_worker_oncall_treasury() {
     auto_swap::grant_worker(&mut r, WORKER2, ts::ctx(&mut scenario));
     auto_swap::grant_oncall(&mut r, ONCALL, ts::ctx(&mut scenario));
     auto_swap::grant_treasury(&mut r, TREASURY, ts::ctx(&mut scenario));
-    assert!(std::vector::contains(auto_swap::v2_workers(&r), &WORKER2));
-    assert!(std::vector::contains(auto_swap::v2_oncalls(&r), &ONCALL));
-    assert!(std::vector::contains(auto_swap::v2_treasuries(&r), &TREASURY));
+    let worker2 = WORKER2;
+    let oncall = ONCALL;
+    let treasury = TREASURY;
+    assert!(std::vector::contains(auto_swap::v2_workers(&r), &worker2));
+    assert!(std::vector::contains(auto_swap::v2_oncalls(&r), &oncall));
+    assert!(std::vector::contains(auto_swap::v2_treasuries(&r), &treasury));
 
     auto_swap::revoke_worker(&mut r, WORKER2, ts::ctx(&mut scenario));
     auto_swap::revoke_oncall(&mut r, ONCALL, ts::ctx(&mut scenario));
     auto_swap::revoke_treasury(&mut r, TREASURY, ts::ctx(&mut scenario));
-    assert!(!std::vector::contains(auto_swap::v2_workers(&r), &WORKER2));
-    assert!(!std::vector::contains(auto_swap::v2_oncalls(&r), &ONCALL));
-    assert!(!std::vector::contains(auto_swap::v2_treasuries(&r), &TREASURY));
+    assert!(!std::vector::contains(auto_swap::v2_workers(&r), &worker2));
+    assert!(!std::vector::contains(auto_swap::v2_oncalls(&r), &oncall));
+    assert!(!std::vector::contains(auto_swap::v2_treasuries(&r), &treasury));
 
     ts::return_shared(r);
     ts::end(scenario);
@@ -567,7 +571,8 @@ fun bootstrap_v8_seats_the_cap_holder_as_admin() {
     ts::next_tx(&mut scenario, PUBLISHER);
     let r = ts::take_shared_by_id<AutoSwapRegistryV2>(&scenario, rid);
     assert_eq!(auto_swap::v2_admin(&r), PUBLISHER);
-    assert!(auto_swap::v2_workers(&r).contains(&PUBLISHER));
+    let publisher = PUBLISHER;
+    assert!(auto_swap::v2_workers(&r).contains(&publisher));
     ts::return_shared(r);
     ts::end(scenario);
 }

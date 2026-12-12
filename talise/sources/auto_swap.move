@@ -66,6 +66,11 @@ const EDestAlreadyAllowed: u64 = 220;
 // clients, so a renumber would silently change what a wallet shows a user.
 const ECapRegistryMismatch: u64 = 221;
 const ENoOpUpdate: u64 = 222;
+/// `bootstrap_v7` is retired; use `bootstrap_v8` (AdminCap-gated).
+const ERetiredUnsafePath: u64 = 223;
+
+// v9 errors. Still append-only, for the same reason.
+const EInvalidRateFloor: u64 = 224;
 
 // Defaults
 const DEFAULT_ADMIN_TRANSFER_DELAY_MS: u64 = 48 * 3600 * 1000; // 48h
@@ -447,7 +452,7 @@ public struct OncallRevoked has copy, drop { addr: address, by: address }
 public struct TreasuryGranted has copy, drop { addr: address, by: address }
 public struct TreasuryRevoked has copy, drop { addr: address, by: address }
 
-public struct AdminTransferStarted has copy, drop {
+public struct AdminTransferBegun has copy, drop {
     current: address,
     pending: address,
     executable_after_ms: u64,
@@ -458,7 +463,7 @@ public struct AdminTransferCancelled has copy, drop {
     was_pending: address,
 }
 
-public struct DelayChangeStarted has copy, drop {
+public struct DelayChangeBegun has copy, drop {
     current_delay_ms: u64,
     pending_delay_ms: u64,
     executable_after_ms: u64,
@@ -486,13 +491,13 @@ public struct AllowedProviderRemoved has copy, drop {
     by: address,
 }
 
-public struct CapV2Migrated has copy, drop {
+public struct CapUpgradedToV2 has copy, drop {
     old_cap_id: ID,
     new_cap_id: ID,
     owner: address,
 }
 
-public struct AutoSwapV2Validated has copy, drop {
+public struct AutoSwapValidatedV2 has copy, drop {
     admin: address,
     vault_id: ID,
     cap_id: ID,
@@ -533,33 +538,23 @@ public struct AutoSwapV2Validated has copy, drop {
 /// or struct-construction-locality — neither works mid-upgrade. The
 /// risk surface is small: an attacker creating a second registry
 /// cannot grant themselves access to the canonical one.
-public fun bootstrap_v7(ctx: &mut TxContext) {
-    let publisher = ctx.sender();
-    let registry = AutoSwapRegistryV2 {
-        id: object::new(ctx),
-        admin: publisher,
-        pending_admin_transfer: option::none(),
-        admin_transfer_delay_ms: DEFAULT_ADMIN_TRANSFER_DELAY_MS,
-        pending_delay_change: option::none(),
-        worker_addresses: vector[publisher],
-        oncall_addresses: vector[],
-        treasury_addresses: vector[],
-        allowed_dest_types: vector[],
-        // Initial provider allowlist per SECURITY-V7.md.
-        allowed_providers: vector[
-            b"CETUS",
-            b"DEEPBOOKV3",
-            b"AFTERMATH",
-            b"CETUSDLMM",
-        ],
-        paused: false,
-        total_validations: 0,
-    };
-
-    let registry_id = object::id(&registry);
-    event::emit(RegistryBootstrapped { registry_id, admin: publisher });
-
-    transfer::share_object(registry);
+public fun bootstrap_v7(_ctx: &mut TxContext) {
+    // RETIRED — the body aborts. A published public function cannot be
+    // removed under `compatible`, so the signature stays.
+    //
+    // This was a permissionless factory for `AutoSwapRegistryV2` that
+    // seated the caller as admin AND sole worker. Because `AutoSwapCapV2`
+    // records no registry, `validate_for_swap_v2` accepts whatever
+    // registry the caller supplies as the authority — so anyone could
+    // mint a registry naming themselves worker and present it against
+    // another vault's v2 cap.
+    //
+    // Aborting does NOT close that path at the OLD package id: old
+    // bytecode stays callable forever and no package here has a version
+    // seam. What it closes is THIS package version continuing to be a
+    // rogue-registry factory. `bootstrap_v8` is the AdminCap-gated
+    // replacement.
+    abort ERetiredUnsafePath
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -652,7 +647,7 @@ public fun begin_admin_transfer(
         scheduled_at_ms: now,
         delay_at_schedule_ms: delay,
     });
-    event::emit(AdminTransferStarted {
+    event::emit(AdminTransferBegun {
         current: registry.admin,
         pending: new_admin,
         executable_after_ms: now + delay,
@@ -707,7 +702,7 @@ public fun begin_delay_change(
         scheduled_at_ms: now,
         delay_at_schedule_ms: delay,
     });
-    event::emit(DelayChangeStarted {
+    event::emit(DelayChangeBegun {
         current_delay_ms: delay,
         pending_delay_ms: new_delay_ms,
         executable_after_ms: now + delay,
@@ -856,7 +851,7 @@ public(package) fun validate_for_swap_v2<T>(
     // 9. Commit + emit.
     cap.used_today = new_used;
     registry.total_validations = registry.total_validations + 1;
-    event::emit(AutoSwapV2Validated {
+    event::emit(AutoSwapValidatedV2 {
         admin: sender,
         vault_id: cap.vault_id,
         cap_id: object::id(cap),
@@ -967,7 +962,7 @@ public fun upgrade_cap_to_v2<T>(
     };
     let new_cap_id = object::id(&new_cap);
 
-    event::emit(CapV2Migrated { old_cap_id, new_cap_id, owner });
+    event::emit(CapUpgradedToV2 { old_cap_id, new_cap_id, owner });
 
     transfer::share_object(new_cap);
 }
@@ -1020,7 +1015,7 @@ public struct AutoSwapCapV3<phantom T> has key, store {
     day_reset_at_ms: u64,
 }
 
-/// Emitted by `validate_for_swap_v3`. Distinct from `AutoSwapV2Validated`
+/// Emitted by `validate_for_swap_v3`. Distinct from `AutoSwapValidatedV2`
 /// because the registry identity is now part of the authorization fact and
 /// an existing payload's fields cannot change after publication. The worker
 /// address is deliberately absent: it is `ctx.sender()`, already carried in
@@ -1226,6 +1221,35 @@ public fun resume_v2<T>(cap: &mut AutoSwapCapV2<T>, ctx: &TxContext) {
     });
 }
 
+/// Admin retirement of a shared v2 cap whose owner can't sign (review
+/// 2026-11-10, H1). A v2 cap records no registry, so every package version's
+/// validator accepts whatever registry a caller passes, including one minted
+/// by the still-callable v7 `bootstrap_v7`; pausing the canonical registry
+/// doesn't stop that. Every version's validator DOES read `paused` and
+/// `expires_at_ms`, so setting both retires the cap at every package id.
+/// One-way: no admin path re-arms a cap; only its owner can, as before.
+public fun admin_retire_cap_v2<T>(_: &AdminCap, cap: &mut AutoSwapCapV2<T>) {
+    cap.paused = true;
+    cap.expires_at_ms = 1;
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: true,
+    });
+}
+
+/// The same for a shared v1 cap (review L1): the v1 registry's admin is the
+/// hot sponsor key forever, so a shared v1 cap is drainable by that key alone.
+public fun admin_retire_cap<T>(_: &AdminCap, cap: &mut AutoSwapCap<T>) {
+    cap.paused = true;
+    cap.expires_at_ms = 1;
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: true,
+    });
+}
+
 /// Owner-only. Re-bounds a v2 cap in place. Passing an `expires_at_ms` that
 /// is already in the past is the supported way to permanently retire a shared
 /// v2 cap (0 still means "no expiry", so it cannot be used to retire one).
@@ -1419,11 +1443,382 @@ public fun cap_v2_day_reset_at_ms<T>(c: &AutoSwapCapV2<T>): u64 {
 public fun cap_v2_expires_at_ms<T>(c: &AutoSwapCapV2<T>): u64 { c.expires_at_ms }
 public fun cap_v2_paused<T>(c: &AutoSwapCapV2<T>): bool { c.paused }
 
+// ═══════════════════════════════════════════════════════════════════
+// v9: an owner-set rate floor — the bound the ticket never carried
+// ═══════════════════════════════════════════════════════════════════
+//
+// What v8 still lets a worker do:
+//   `SwapTicket` and `SwapTicketV2` bind an OBJECT, not a VALUE. Every
+//   sink through v3 asserts only that the output is non-zero, so a worker
+//   that extracts 1_000 Source can close the potato with 1 unit of Dest
+//   and keep the difference. The ticket records `from_amount`, but no
+//   sink ever compares it to what came back — it is copied into the
+//   event and nothing else. The per-swap and per-day ceilings bound how
+//   much can be TAKEN per tick; they say nothing about what must be
+//   RETURNED, so the throttle only rations the theft.
+//
+// Why an owner-set floor and not an oracle:
+//   This package has zero inter-package dependencies. A price feed would
+//   make every swap depend on a third party's liveness, freshness and
+//   confidence semantics, and would move the trust decision from the
+//   user to whoever operates the feed. The user already knows the worst
+//   rate they are willing to accept, and the worker — the adversary in
+//   this threat model — does not get to choose it. The floor is set at
+//   mint by the vault owner, changed only by the vault owner, and
+//   snapshotted onto the ticket at extract time so a change landing
+//   later in the same PTB cannot relax a swap already in flight.
+//
+// Why the floor rides on the ticket rather than a new parameter:
+//   Published signatures are frozen, so no existing sink can grow a
+//   `min_out`. Carrying the floor on a new, distinct, ability-less
+//   ticket type is what lets a sink enforce a bound its caller never
+//   supplies — and makes it a type error, not a runtime check, to open a
+//   swap under a floor and close it through a sink that never heard of
+//   one. See `vault::SwapTicketV3`.
+
+/// v8 cap plus the bound the sinks could not previously enforce: the
+/// worst exchange rate the vault owner will accept for a swap opened
+/// against this cap. Read the floor as "at least `min_rate_num` units of
+/// Dest for every `min_rate_den` units of Source", both in native
+/// decimals — folding the two coins' decimal difference into the ratio
+/// is the owner's job, because this module never sees `Dest`.
+public struct AutoSwapCapV4<phantom T> has key, store {
+    id: UID,
+    /// The ONLY `AutoSwapRegistryV2` that may authorize swaps against
+    /// this cap. Same binding, and same first-check placement, as V3.
+    registry_id: ID,
+    vault_id: ID,
+    owner: address,
+    max_per_swap: u64,
+    expires_at_ms: u64,
+    paused: bool,
+    max_per_day: u64,
+    used_today: u64,
+    day_reset_at_ms: u64,
+    /// Floor numerator. Zero is rejected on every write: an unset client
+    /// field must not silently restore v3's "any non-zero output closes
+    /// the ticket".
+    min_rate_num: u64,
+    /// Floor denominator. Zero is rejected on every write — it makes the
+    /// comparison meaningless rather than merely lax.
+    min_rate_den: u64,
+}
+
+/// Emitted when a v4 cap is minted. Distinct from `AutoSwapEnabled`
+/// because the daily budget and the rate floor are part of what the user
+/// consented to, and a published payload's fields cannot change — the
+/// same reason `AutoSwapV3Validated` exists rather than a wider
+/// `AutoSwapValidatedV2`. Carries every field needed to reconstruct the
+/// cap's initial state, so the floor in force at any later swap is
+/// replayable from this plus the `AutoSwapRateFloorUpdated` stream.
+public struct AutoSwapV4Enabled has copy, drop {
+    owner: address,
+    registry_id: ID,
+    vault_id: ID,
+    cap_id: ID,
+    coin_type: vector<u8>,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    min_rate_num: u64,
+    min_rate_den: u64,
+}
+
+/// Emitted whenever an owner moves a v4 cap's rate floor. The old/new
+/// pair is what lets an indexer say which floor governed a given swap
+/// without re-reading the cap object at every version.
+public struct AutoSwapRateFloorUpdated has copy, drop {
+    owner: address,
+    cap_id: ID,
+    old_min_rate_num: u64,
+    old_min_rate_den: u64,
+    new_min_rate_num: u64,
+    new_min_rate_den: u64,
+}
+
+/// Mint a registry-bound v4 cap. `public(package)` for the same reason
+/// `new_cap_v3` is: only `vault::enable_auto_swap_v4` may call it, and
+/// only after asserting the minter owns the vault.
+public(package) fun new_cap_v4<T>(
+    registry: &AutoSwapRegistryV2,
+    vault_id: ID,
+    owner: address,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    min_rate_num: u64,
+    min_rate_den: u64,
+    clock: &Clock,
+    ctx: &mut TxContext,
+): AutoSwapCapV4<T> {
+    assert!(max_per_swap > 0, EInvalidMax);
+    assert!(max_per_day > 0, EInvalidMaxPerDay);
+    assert!(max_per_day >= max_per_swap, EInvalidMaxPerDay);
+    assert_rate_floor(min_rate_num, min_rate_den);
+
+    let cap = AutoSwapCapV4<T> {
+        id: object::new(ctx),
+        registry_id: object::id(registry),
+        vault_id,
+        owner,
+        max_per_swap,
+        expires_at_ms,
+        paused: false,
+        max_per_day,
+        used_today: 0,
+        day_reset_at_ms: clock.timestamp_ms() + DAY_MS,
+        min_rate_num,
+        min_rate_den,
+    };
+
+    event::emit(AutoSwapV4Enabled {
+        owner,
+        registry_id: cap.registry_id,
+        vault_id,
+        cap_id: object::id(&cap),
+        coin_type: type_name::with_defining_ids<T>().into_string().into_bytes(),
+        max_per_swap,
+        max_per_day,
+        expires_at_ms,
+        min_rate_num,
+        min_rate_den,
+    });
+
+    cap
+}
+
+/// v4 validation. Identical to `validate_for_swap_v3` — extraction-time
+/// authority did not change in v4. The floor is deliberately NOT checked
+/// here: nothing is known about the output yet, so it is the sink's
+/// postcondition, enforced against the value the ticket carries.
+///
+/// Emits `AutoSwapV3Validated` rather than a v4 twin because the facts a
+/// validation establishes — registry, vault, cap, amount, throttle state
+/// after the charge — are exactly the same set. The cap id distinguishes
+/// generations; `AutoSwapV4Enabled` records which one it is.
+public(package) fun validate_for_swap_v4<T>(
+    registry: &mut AutoSwapRegistryV2,
+    cap: &mut AutoSwapCapV4<T>,
+    amount: u64,
+    clock: &Clock,
+    ctx: &TxContext,
+) {
+    // 0. Authority identity, before anything that authority governs.
+    assert!(object::id(registry) == cap.registry_id, ECapRegistryMismatch);
+    // 1. Global pause kill switch.
+    assert!(!registry.paused, ERegistryPaused);
+    // 2. Sender must be a Worker of THAT registry.
+    assert!(registry.worker_addresses.contains(&ctx.sender()), ENotWorker);
+    // 3. Per-cap pause.
+    assert!(!cap.paused, ECapPaused);
+    // 4. Expiry (0 = no expiry).
+    let now = clock.timestamp_ms();
+    if (cap.expires_at_ms != 0) {
+        assert!(now <= cap.expires_at_ms, ECapExpired);
+    };
+    // 5. Per-swap ceiling.
+    assert!(amount <= cap.max_per_swap, EAmountExceedsCap);
+    // 6. Day rollover.
+    if (now >= cap.day_reset_at_ms) {
+        cap.used_today = 0;
+        cap.day_reset_at_ms = now + DAY_MS;
+    };
+    // 7. Overflow-safe addition (see the v2 note on why we guard u64 here).
+    assert!(amount <= U64_MAX - cap.used_today, EOverflow);
+    let new_used = cap.used_today + amount;
+    // 8. Daily budget.
+    assert!(new_used <= cap.max_per_day, EDailyBudgetExceeded);
+
+    cap.used_today = new_used;
+    registry.total_validations = registry.total_validations + 1;
+
+    event::emit(AutoSwapV3Validated {
+        registry_id: cap.registry_id,
+        vault_id: cap.vault_id,
+        cap_id: object::id(cap),
+        amount,
+        used_today_after: cap.used_today,
+        day_reset_at_ms: cap.day_reset_at_ms,
+        coin_type: type_name::with_defining_ids<T>().into_string().into_bytes(),
+    });
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Owner controls for v4 caps — the same lifecycle v3 has, so a v4 cap
+// is never harder to revoke than the generation it replaces.
+
+/// Owner-only. Suspends worker validation against this cap.
+public fun pause_v4<T>(cap: &mut AutoSwapCapV4<T>, ctx: &TxContext) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(!cap.paused, ENoOpUpdate);
+
+    cap.paused = true;
+
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: true,
+    });
+}
+
+/// Owner-only. Re-enables a paused cap.
+public fun resume_v4<T>(cap: &mut AutoSwapCapV4<T>, ctx: &TxContext) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(cap.paused, ENoOpUpdate);
+
+    cap.paused = false;
+
+    event::emit(AutoSwapPaused {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        paused: false,
+    });
+}
+
+/// Owner-only. Re-bounds a v4 cap in place; a past `expires_at_ms`
+/// retires it. The rate floor moves through `update_rate_floor_v4`
+/// instead, so a routine limit change cannot quietly widen it.
+public fun update_bounds_v4<T>(
+    cap: &mut AutoSwapCapV4<T>,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    ctx: &TxContext,
+) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert!(max_per_swap > 0, EInvalidMax);
+    assert!(max_per_day > 0, EInvalidMaxPerDay);
+    assert!(max_per_day >= max_per_swap, EInvalidMaxPerDay);
+    assert!(
+        max_per_swap != cap.max_per_swap
+            || max_per_day != cap.max_per_day
+            || expires_at_ms != cap.expires_at_ms,
+        ENoOpUpdate,
+    );
+
+    let old_max_per_swap = cap.max_per_swap;
+    let old_max_per_day = cap.max_per_day;
+    let old_expires_at_ms = cap.expires_at_ms;
+
+    cap.max_per_swap = max_per_swap;
+    cap.max_per_day = max_per_day;
+    cap.expires_at_ms = expires_at_ms;
+
+    event::emit(AutoSwapBoundsUpdated {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        old_max_per_swap,
+        new_max_per_swap: max_per_swap,
+        old_max_per_day,
+        new_max_per_day: max_per_day,
+        old_expires_at_ms,
+        new_expires_at_ms: expires_at_ms,
+    });
+}
+
+/// Owner-only. Moves the floor this cap's sinks enforce.
+///
+/// A ticket already outstanding is unaffected: it carries the floor that
+/// was in force when the swap opened, so a worker cannot compose a
+/// loosening call ahead of its own deposit inside one PTB. Only the
+/// vault owner can call this, and the worker is not the vault owner.
+public fun update_rate_floor_v4<T>(
+    cap: &mut AutoSwapCapV4<T>,
+    min_rate_num: u64,
+    min_rate_den: u64,
+    ctx: &TxContext,
+) {
+    assert!(ctx.sender() == cap.owner, ENotOwner);
+    assert_rate_floor(min_rate_num, min_rate_den);
+    // The emitted old/new pair must describe a real transition. Ratios
+    // that reduce to the same rate are still a real field change, and the
+    // event records the fields.
+    assert!(
+        min_rate_num != cap.min_rate_num || min_rate_den != cap.min_rate_den,
+        ENoOpUpdate,
+    );
+
+    let old_min_rate_num = cap.min_rate_num;
+    let old_min_rate_den = cap.min_rate_den;
+
+    cap.min_rate_num = min_rate_num;
+    cap.min_rate_den = min_rate_den;
+
+    event::emit(AutoSwapRateFloorUpdated {
+        owner: cap.owner,
+        cap_id: object::id(cap),
+        old_min_rate_num,
+        old_min_rate_den,
+        new_min_rate_num: min_rate_num,
+        new_min_rate_den: min_rate_den,
+    });
+}
+
+// ───────────────────────────────────────────────────────────────────
+// v9 read accessors
+
+public fun cap_v4_registry<T>(c: &AutoSwapCapV4<T>): ID { c.registry_id }
+public fun cap_v4_vault<T>(c: &AutoSwapCapV4<T>): ID { c.vault_id }
+public fun cap_v4_owner<T>(c: &AutoSwapCapV4<T>): address { c.owner }
+public fun cap_v4_max_per_swap<T>(c: &AutoSwapCapV4<T>): u64 { c.max_per_swap }
+public fun cap_v4_max_per_day<T>(c: &AutoSwapCapV4<T>): u64 { c.max_per_day }
+public fun cap_v4_used_today<T>(c: &AutoSwapCapV4<T>): u64 { c.used_today }
+public fun cap_v4_day_reset_at_ms<T>(c: &AutoSwapCapV4<T>): u64 {
+    c.day_reset_at_ms
+}
+public fun cap_v4_expires_at_ms<T>(c: &AutoSwapCapV4<T>): u64 { c.expires_at_ms }
+public fun cap_v4_paused<T>(c: &AutoSwapCapV4<T>): bool { c.paused }
+public fun cap_v4_min_rate_num<T>(c: &AutoSwapCapV4<T>): u64 { c.min_rate_num }
+public fun cap_v4_min_rate_den<T>(c: &AutoSwapCapV4<T>): u64 { c.min_rate_den }
+
+// ───────────────────────────────────────────────────────────────────
+// v9 internal helpers
+
+/// A floor is only a floor when both halves are non-zero. A zero
+/// denominator has no meaning at all; a zero numerator accepts any
+/// non-zero output, which is precisely the behaviour this generation
+/// exists to remove — so both fail closed rather than degrade quietly.
+fun assert_rate_floor(min_rate_num: u64, min_rate_den: u64) {
+    assert!(min_rate_num > 0, EInvalidRateFloor);
+    assert!(min_rate_den > 0, EInvalidRateFloor);
+}
+
 // ───────────────────────────────────────────────────────────────────
 // Test-only v7 shims
 
 #[test_only]
-public fun test_bootstrap_v7(ctx: &mut TxContext) { bootstrap_v7(ctx) }
+/// Test-only reconstruction of the RETIRED `bootstrap_v7`.
+/// The production function now aborts, but the legacy registry shape it
+/// produced is still what lives on mainnet, so the v2-path tests must be
+/// able to build one. This is the only way to construct it.
+public fun test_bootstrap_v7(ctx: &mut TxContext) {
+    let publisher = ctx.sender();
+    let registry = AutoSwapRegistryV2 {
+        id: object::new(ctx),
+        admin: publisher,
+        pending_admin_transfer: option::none(),
+        admin_transfer_delay_ms: DEFAULT_ADMIN_TRANSFER_DELAY_MS,
+        pending_delay_change: option::none(),
+        worker_addresses: vector[publisher],
+        oncall_addresses: vector[],
+        treasury_addresses: vector[],
+        allowed_dest_types: vector[],
+        // Initial provider allowlist per SECURITY-V7.md.
+        allowed_providers: vector[
+            b"CETUS",
+            b"DEEPBOOKV3",
+            b"AFTERMATH",
+            b"CETUSDLMM",
+        ],
+        paused: false,
+        total_validations: 0,
+    };
+
+    let registry_id = object::id(&registry);
+    event::emit(RegistryBootstrapped { registry_id, admin: publisher });
+
+    transfer::share_object(registry);
+}
 
 #[test_only]
 public fun test_validate_for_swap_v2<T>(

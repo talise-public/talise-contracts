@@ -68,13 +68,36 @@
 /// HONEST LIMITS OF THE ROTATION FIX. The router cannot read the balance of a
 /// foreign venue receipt (`Obligation`, `AccountCap`, …) from Move, so value
 /// conservation is delegated to a per-venue adapter module that must live in
-/// THIS package and mint the `VenueDeposit` attestation after reading the real
-/// destination value. No such adapter is published yet, so `VenueDeposit` is
-/// unconstructible outside the package and keeper rotation is therefore FAIL
-/// CLOSED: `begin_rotation_v2` can start, but the transaction cannot complete
-/// and so moves nothing. That is deliberate. Until an audited adapter lands,
-/// the only working money path is the owner-signed
-/// `deposit_receipt_v2` / `take_receipt_v2` pair.
+/// THIS package and mint the `VenueWithdrawal` / `VenueDeposit` attestations
+/// after reading the real source and destination values. No such adapter is
+/// published yet, so neither attestation is constructible outside the package
+/// and keeper rotation is therefore FAIL CLOSED: `begin_rotation_v2` can start,
+/// but the transaction cannot complete and so moves nothing. That is
+/// deliberate. Until an audited adapter lands, the only working money path is
+/// the owner-signed `deposit_receipt_v2` / `take_receipt_v2` pair.
+///
+/// PRE-PUBLICATION FIX (2026-09-04). Everything named `*_v2` here is still
+/// UNPUBLISHED — mainnet `0xa58f2dee…` is generation 1 and contains no `*V2`
+/// type at all — so these layouts and signatures were changed now, while they
+/// are still free, rather than duplicated again later:
+///
+///   5. `RotationTicketV2` bound a NUMBER, not the value removed. `amount` is
+///      the KEEPER's own declared notional, checked only against the caps, and
+///      the destination floor was derived from it — so a keeper could declare
+///      `amount = 1` against a $1M source receipt, deposit one micro-unit
+///      through a genuine adapter, satisfy `1 >= floor(1)`, and keep the rest.
+///      The rotation now also requires a `VenueWithdrawal` carrying the value
+///      the source adapter MEASURED: the floor is taken on that value, the
+///      declared notional must cover it, and both attestations are bound to the
+///      ticket's `position_id` so two rotations in one PTB cannot be crossed.
+///   6. No version seam. `YieldPositionV2` and `RebalanceRegistryV2` now carry a
+///      `version` asserted before every other guard at every v2 mutation, with
+///      an authorized `migrate_*`. Without it a future fix could not retire the
+///      code it replaces — which is the exact reason the v1/v2 duplication above
+///      exists, and it was being reproduced.
+///   7. No ownership handoff. A `YieldPositionV2` whose owner key was lost
+///      stranded every receipt it custodies forever; `transfer_ownership_v2`
+///      reassigns the owner and disarms the authority the OLD owner granted.
 ///
 /// TRUST MODEL (identical to auto_swap, stated plainly for the audit): the
 /// keeper key is Talise's; the per-rotation + decaying-window caps bound the
@@ -142,6 +165,18 @@ const EWorkerExists: u64 = 428;
 const EWorkerNotFound: u64 = 429;
 /// Caps must be non-zero and the window cap at least one rotation wide.
 const EInvalidCaps: u64 = 430;
+// ── Appended by the 2026-09-04 pre-publication fix ──
+/// An attestation was minted for a position other than the ticket's.
+const EWrongPositionAttestation: u64 = 431;
+/// The venue adapter attested a withdrawal from a venue other than `from_venue`.
+const EWrongSourceAttestation: u64 = 432;
+/// The MEASURED value withdrawn exceeds the notional the keeper declared, so
+/// the caps never bounded the value actually at risk.
+const EWithdrawalExceedsNotional: u64 = 433;
+/// The object is on a superseded package generation; `migrate_*` it first.
+const EWrongVersion: u64 = 434;
+/// A position may not be handed to the null address.
+const EZeroAddress: u64 = 435;
 
 // ───────────────────────────────────────────────────────────────────
 // Venue ids — the fixed allowlist (security-ranked; see YIELD-ROUTER.md).
@@ -156,6 +191,20 @@ const MAX_VENUE_ID: u8 = 8;
 
 // ───────────────────────────────────────────────────────────────────
 // Protocol constants
+
+/// Operational package generation. Asserted before every other guard at every
+/// v2 mutation site, and advanced on a live object only by `migrate_position_v2`
+/// / `migrate_registry_v2`.
+///
+/// Old published package versions stay callable at their own package id
+/// forever, so a fix shipped as an upgrade cannot retire the code it replaces
+/// unless the shared state itself refuses the old generation. That is precisely
+/// the trap the v1 surface above is stuck in: `YieldPosition` cannot gain a
+/// field, so the only available remedy was to duplicate the entire type. The
+/// seam exists so that never has to happen twice. BUMP THIS whenever an upgrade
+/// must stop the previous generation's mutators from touching v2 state, and not
+/// otherwise — every bump forces every owner and the admin to migrate.
+const VERSION: u64 = 1;
 
 /// Hard bound on the keeper allowlist. The set is scanned linearly on every
 /// rotation and by an admin who may have lost track of old keys, so it is
@@ -236,6 +285,14 @@ public struct YieldPosition has key {
 /// resetting wholesale.
 public struct YieldPositionV2 has key {
     id: UID,
+    /// Operational package generation; see `VERSION`. Asserted first by every
+    /// v2 mutation, advanced by the OWNER via `migrate_position_v2` — the owner
+    /// gates it because a seam only the admin could clear would let the admin
+    /// freeze a user's own exit.
+    version: u64,
+    /// The only address that may deposit, withdraw, arm or disarm. Changed ONLY
+    /// by `transfer_ownership_v2`, which also drops the rebalance authority the
+    /// outgoing owner granted.
     owner: address,
     /// Tracked USDC cost basis across all venues → honest earned accounting.
     basis_usdc: u64,
@@ -292,6 +349,11 @@ public struct RebalanceRegistry has key {
 /// rotation stop, and a rotatable admin.
 public struct RebalanceRegistryV2 has key {
     id: UID,
+    /// Operational package generation; see `VERSION`. Advanced by the admin via
+    /// `migrate_registry_v2`. A stale registry stops rotation and nothing else:
+    /// owner-signed deposits and withdrawals never read it, so a pending
+    /// migration cannot trap a user's money.
+    version: u64,
     admin: address,
     /// Pending two-step admin handoff. `none` when no rotation is in flight.
     pending_admin: Option<PendingAdminTransfer>,
@@ -337,26 +399,58 @@ public struct RotationTicket {
 }
 
 /// Hot potato bracketing a v2 rotation. Consumed by `end_rotation_v2`, which
-/// also demands a `VenueDeposit` attesting the value that actually landed —
-/// together they bind both the destination OBJECT and its VALUE.
+/// also demands a `VenueWithdrawal` and a `VenueDeposit` — the measured value
+/// that left the source and the measured value that landed at the destination.
+/// Together they bind the destination OBJECT, its VALUE, and the value it is
+/// required to be worth.
 public struct RotationTicketV2 {
     position_id: ID,
     from_venue: u8,
     to_venue: u8,
-    /// USDC notional authorized for this rotation; the destination floor is
-    /// derived from it.
+    /// USDC notional the KEEPER declared for this rotation. It is what the
+    /// per-rotation and windowed caps are charged against, and it is
+    /// caller-chosen — so it is a CEILING on the measured withdrawal, never the
+    /// basis of the destination floor. See `VenueWithdrawal`.
     amount: u64,
 }
 
+/// Sealed attestation that `value` USDC-equivalent was actually WITHDRAWN from
+/// `venue` under position `position_id` — the real worth of the receipt
+/// `begin_rotation_v2` handed out.
+///
+/// THIS IS THE VALUE THE ROTATION IS MEASURED AGAINST. Before it existed, the
+/// only number in the flow was the ticket's `amount`, which the keeper chooses
+/// and which was checked against nothing but the caps. A keeper could declare
+/// `amount = 1` against a $1M source receipt, take the whole receipt, deposit
+/// one micro-unit through a genuine adapter, and pass `1 >= floor(1)`. The
+/// destination floor is now `floor(value)` and `value <= amount`, so the
+/// declared notional can no longer understate what is at risk and the caps
+/// finally bound real money.
+///
+/// Same sealing as `VenueDeposit`: no abilities, and its only constructor is
+/// `public(package)`, so only a source-side venue adapter inside THIS package —
+/// one that has read what the withdraw leg actually returned — can mint it.
+public struct VenueWithdrawal {
+    position_id: ID,
+    venue: u8,
+    value: u64,
+}
+
 /// Sealed attestation that `value` USDC-equivalent was deposited into `venue`
-/// and produced the receipt being handed to `end_rotation_v2`.
+/// under position `position_id`, producing the receipt being handed to
+/// `end_rotation_v2`.
 ///
 /// No abilities and no public constructor: it can only be minted by
 /// `new_venue_deposit`, which is `public(package)`, so only a venue adapter
 /// module inside THIS package can produce one — and it must be consumed by
 /// `end_rotation_v2` in the same transaction. That is what turns "the keeper
 /// chose the replacement struct" from a policy question into a type error.
+///
+/// `position_id` is what stops two rotations in the same PTB from having their
+/// tickets and attestations crossed: a cheap $10 deposit cannot be presented to
+/// close the $1M position's rotation.
 public struct VenueDeposit {
+    position_id: ID,
     venue: u8,
     value: u64,
 }
@@ -410,16 +504,33 @@ public struct RebalanceArmed has copy, drop {
 }
 public struct RebalancePauseSet has copy, drop { position_id: ID, paused: bool }
 public struct RebalanceDisarmed has copy, drop { position_id: ID }
-/// Carries `value_in` — the adapter-attested value that actually landed at the
-/// destination — alongside the authorized notional, so a rotation that lost
-/// value inside the allowed slippage band is still auditable.
+/// Carries both adapter-attested values — `value_out` left the source,
+/// `value_in` landed at the destination — alongside the keeper's declared
+/// notional, so a rotation that lost value inside the allowed slippage band is
+/// auditable, and so a keeper who habitually declares a notional far above what
+/// they actually move is visible in the stream rather than only in the caps.
 public struct RotatedV2 has copy, drop {
     position_id: ID,
     from_venue: u8,
     to_venue: u8,
     amount: u64,
+    value_out: u64,
     value_in: u64,
     ts_ms: u64,
+}
+
+/// Custody of a v2 position moved. The old/new pair is the deliberate
+/// redundancy that lets an indexer follow a position across a wallet migration.
+public struct PositionOwnerChangedV2 has copy, drop {
+    position_id: ID,
+    old_owner: address,
+    new_owner: address,
+}
+/// A v2 object was advanced onto a newer package generation.
+public struct VersionMigrated has copy, drop {
+    object_id: ID,
+    old_version: u64,
+    new_version: u64,
 }
 
 public struct RegistryV2Created has copy, drop { registry_id: ID, legacy_registry_id: ID }
@@ -606,6 +717,7 @@ public fun end_rotation<R2: key + store>(
 public fun mint_position_v2(ctx: &mut TxContext) {
     let pos = YieldPositionV2 {
         id: object::new(ctx),
+        version: VERSION,
         owner: ctx.sender(),
         basis_usdc: 0,
         active_venues: 0,
@@ -632,6 +744,7 @@ public fun deposit_receipt_v2<R: key + store>(
     basis_usdc: u64,
     ctx: &TxContext,
 ) {
+    assert_position_version(pos);
     assert!(ctx.sender() == pos.owner, ENotOwner);
     assert!(is_known_venue(venue), EVenueNotAllowed);
     assert!(!dof::exists(&pos.id, venue), EVenueOccupied);
@@ -650,12 +763,19 @@ public fun deposit_receipt_v2<R: key + store>(
 
 /// Owner pulls a venue receipt back out of a v2 position. Rejects a
 /// `basis_removed` larger than the tracked basis rather than clamping it.
+///
+/// This is the owner's exit, and it IS version-gated — it mutates shared
+/// protocol state (basis, the venue bitset, the receipt table), so a superseded
+/// generation must not reach it. That is not a trap: `migrate_position_v2` is
+/// owner-gated, so the owner can always clear the seam themselves in the same
+/// PTB and walk out. No admin stands between a user and their money.
 public fun take_receipt_v2<R: key + store>(
     pos: &mut YieldPositionV2,
     venue: u8,
     basis_removed: u64,
     ctx: &TxContext,
 ): R {
+    assert_position_version(pos);
     assert!(ctx.sender() == pos.owner, ENotOwner);
     assert!(dof::exists_with_type<u8, R>(&pos.id, venue), ENoReceipt);
     assert!(basis_removed <= pos.basis_usdc, EBasisUnderflow);
@@ -671,6 +791,88 @@ public fun take_receipt_v2<R: key + store>(
         basis_total: pos.basis_usdc,
     });
     receipt
+}
+
+/// Hand a position to `new_owner`.
+///
+/// Without this, custody has no exit. `YieldPositionV2` is SHARED and every
+/// value-moving path asserts `sender == owner`, so the `owner` field is the
+/// whole of ownership: an owner who loses that key — a wallet migration, a lost
+/// device — can never sign `take_receipt_v2` again, and every venue receipt the
+/// position custodies is stranded permanently. There is no admin override by
+/// design, so the owner must be able to name a successor while they still can.
+/// This is the same defect `talise-goals` fixed in `30cdb297`; the vault could
+/// take itself by value because it is owned, and a shared object cannot, so the
+/// field is reassigned in place instead.
+///
+/// Arming does NOT carry over. The rebalance authority is a grant the OUTGOING
+/// owner made, over their own money, to a registry the incoming owner has never
+/// seen; leaving it live would hand a keeper standing permission the new owner
+/// never gave. They re-arm with `enable_rebalance_v2` if they want it.
+public fun transfer_ownership_v2(
+    pos: &mut YieldPositionV2,
+    new_owner: address,
+    ctx: &TxContext,
+) {
+    assert_position_version(pos);
+    assert!(ctx.sender() == pos.owner, ENotOwner);
+    // Handing a position to @0x0 would strand it exactly like the lost key this
+    // function exists to survive.
+    assert!(new_owner != @0x0, EZeroAddress);
+    assert!(new_owner != pos.owner, ENoStateChange);
+
+    let position_id = pos.id.to_inner();
+    let old_owner = pos.owner;
+    let was_armed = pos.rebalance_enabled || pos.registry_id.is_some();
+    pos.owner = new_owner;
+    pos.rebalance_enabled = false;
+    pos.registry_id = option::none();
+
+    event::emit(PositionOwnerChangedV2 { position_id, old_owner, new_owner });
+    if (was_armed) {
+        event::emit(RebalanceDisarmed { position_id });
+    }
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Version seam
+
+/// Advance a position onto the running package generation. Owner-gated: the
+/// seam guards the owner's own money, so nobody else may decide when it clears.
+///
+/// Only moves FORWARD, and only to the compiled constant, so a stale build
+/// cannot rewind a position into a generation whose guards it has already
+/// passed. Without this the seam would be a one-way trap: a position minted by
+/// generation N could never be used by generation N+1.
+public fun migrate_position_v2(pos: &mut YieldPositionV2, ctx: &TxContext) {
+    assert!(ctx.sender() == pos.owner, ENotOwner);
+    assert!(pos.version < VERSION, EWrongVersion);
+
+    let old_version = pos.version;
+    pos.version = VERSION;
+
+    event::emit(VersionMigrated {
+        object_id: pos.id.to_inner(),
+        old_version,
+        new_version: VERSION,
+    });
+}
+
+/// Advance the registry onto the running package generation. Admin-gated for
+/// the same reason every other registry mutation is: it is package-wide keeper
+/// policy, not one user's state.
+public fun migrate_registry_v2(reg: &mut RebalanceRegistryV2, ctx: &TxContext) {
+    assert!(ctx.sender() == reg.admin, ENotOwner);
+    assert!(reg.version < VERSION, EWrongVersion);
+
+    let old_version = reg.version;
+    reg.version = VERSION;
+
+    event::emit(VersionMigrated {
+        object_id: reg.id.to_inner(),
+        old_version,
+        new_version: VERSION,
+    });
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -693,6 +895,8 @@ public fun enable_rebalance_v2(
     clock: &Clock,
     ctx: &TxContext,
 ) {
+    assert_position_version(pos);
+    assert_registry_version(registry);
     assert!(ctx.sender() == pos.owner, ENotOwner);
     assert!(max_per_rotation > 0, EInvalidCaps);
     // A window cap below one rotation would make the per-rotation cap a lie.
@@ -723,6 +927,7 @@ public fun enable_rebalance_v2(
 /// redundant call: this is the panic button, and a failed transaction is the
 /// wrong answer to "pause it again".
 public fun set_rebalance_paused_v2(pos: &mut YieldPositionV2, paused: bool, ctx: &TxContext) {
+    assert_position_version(pos);
     assert!(ctx.sender() == pos.owner, ENotOwner);
     if (pos.rebalance_paused != paused) {
         pos.rebalance_paused = paused;
@@ -733,6 +938,7 @@ public fun set_rebalance_paused_v2(pos: &mut YieldPositionV2, paused: bool, ctx:
 /// Owner hard-disables rotation and DROPS the registry binding, so a later
 /// re-arm must name a registry again rather than silently inheriting one.
 public fun disable_rebalance_v2(pos: &mut YieldPositionV2, ctx: &TxContext) {
+    assert_position_version(pos);
     assert!(ctx.sender() == pos.owner, ENotOwner);
     if (pos.rebalance_enabled || pos.registry_id.is_some()) {
         pos.rebalance_enabled = false;
@@ -744,15 +950,24 @@ public fun disable_rebalance_v2(pos: &mut YieldPositionV2, ctx: &TxContext) {
 // ───────────────────────────────────────────────────────────────────
 // Rotation — v2, keeper-signed, bracketed by the hot potato
 
-/// Begin a rotation: validate the registry binding FIRST, then the global
-/// stop, the worker set, the inline caps and the venue allowlist; remove the
-/// SOURCE receipt and hand it back alongside a `RotationTicketV2`.
+/// Begin a rotation: validate the version seam and the registry binding FIRST,
+/// then the global stop, the worker set, the inline caps and the venue
+/// allowlist; remove the SOURCE receipt and hand it back alongside a
+/// `RotationTicketV2`.
 ///
 /// The keeper's PTB then composes `<from>::withdraw → USDC → <to>::deposit`
-/// through an in-package venue adapter, which attests the landed value as a
-/// `VenueDeposit`, and MUST call `end_rotation_v2`. Until such an adapter is
-/// published, no transaction that starts here can complete — the rotation
-/// aborts whole and moves nothing, which is the intended fail-closed posture.
+/// through in-package venue adapters, which attest the value that actually left
+/// the source (`VenueWithdrawal`) and the value that actually landed at the
+/// destination (`VenueDeposit`), and MUST call `end_rotation_v2`. Until such
+/// adapters are published, no transaction that starts here can complete — the
+/// rotation aborts whole and moves nothing, which is the intended fail-closed
+/// posture.
+///
+/// `amount` is the keeper's DECLARED notional and is charged against the caps
+/// here, before the real value is knowable in Move. It is not trusted as the
+/// value rotated: `end_rotation_v2` refuses a measured withdrawal larger than
+/// it, so the caps bound real money and an under-declared rotation simply
+/// fails.
 public fun begin_rotation_v2<R: key + store>(
     pos: &mut YieldPositionV2,
     registry: &RebalanceRegistryV2,
@@ -762,7 +977,11 @@ public fun begin_rotation_v2<R: key + store>(
     clock: &Clock,
     ctx: &TxContext,
 ): (R, RotationTicketV2) {
-    // FIRST: is this even the registry the owner delegated to? Without this,
+    // (0) the version seam, before any other guard, so a superseded package
+    // generation cannot reach a mutation even by way of a guard that passes.
+    assert_position_version(pos);
+    assert_registry_version(registry);
+    // Then: is this even the registry the owner delegated to? Without this,
     // an attacker mints their own registry, names themselves a worker, and
     // every check below reads their own answers.
     assert!(pos.registry_id.contains(&registry.id.to_inner()), EWrongRegistry);
@@ -809,25 +1028,64 @@ public fun begin_rotation_v2<R: key + store>(
 
 /// Close a rotation: store the destination receipt and consume the ticket.
 ///
-/// Two bindings, not one. `ticket.position_id` proves the funds land back in
-/// THIS position, and `deposit` — a sealed attestation only an in-package
-/// venue adapter can mint — proves the destination receipt is the one that
-/// venue just issued for at least `amount` less the compiled slippage floor.
-/// A keeper cannot substitute a worthless struct from their own package,
-/// because they cannot construct the attestation at all.
+/// Four bindings, not one, and the money one is `withdrawal`:
+///
+///   • `ticket.position_id` proves the funds land back in THIS position;
+///   • `withdrawal` — sealed, mintable only by an in-package SOURCE adapter that
+///     read what the withdraw leg actually returned — is the only honest
+///     statement of how much value this rotation is moving. The destination
+///     floor is taken on it, and the keeper's declared `amount` must cover it,
+///     which is what finally makes the per-rotation and windowed caps bound
+///     real money rather than a number the keeper chose;
+///   • `deposit` — sealed the same way, minted by the DESTINATION adapter —
+///     proves the receipt being stored is the one that venue just issued, so a
+///     worthless struct from the keeper's own package is a type error, not a
+///     policy failure;
+///   • both attestations carry `position_id` and a venue, so two rotations
+///     running in one PTB cannot have their tickets and attestations crossed:
+///     a $10 rotation's paperwork cannot close a $1M one.
+///
+/// WHAT THIS STILL CANNOT SEE: the source adapter reports the value; a
+/// compromised ADAPTER lies at will. The trust boundary is therefore the
+/// package's own audited adapter code, not the keeper — which is the whole
+/// reason the constructors are `public(package)`.
 public fun end_rotation_v2<R2: key + store>(
     pos: &mut YieldPositionV2,
     new_receipt: R2,
+    withdrawal: VenueWithdrawal,
     deposit: VenueDeposit,
     ticket: RotationTicketV2,
     clock: &Clock,
 ) {
-    let RotationTicketV2 { position_id, from_venue, to_venue, amount } = ticket;
-    let VenueDeposit { venue: deposited_venue, value: value_in } = deposit;
+    assert_position_version(pos);
 
+    let RotationTicketV2 { position_id, from_venue, to_venue, amount } = ticket;
+    let VenueWithdrawal {
+        position_id: withdrawn_from_position,
+        venue: withdrawn_venue,
+        value: value_out,
+    } = withdrawal;
+    let VenueDeposit {
+        position_id: deposited_to_position,
+        venue: deposited_venue,
+        value: value_in,
+    } = deposit;
+
+    // Identity first: which position, then which legs of which rotation.
     assert!(position_id == pos.id.to_inner(), EWrongPosition);
+    assert!(withdrawn_from_position == position_id, EWrongPositionAttestation);
+    assert!(deposited_to_position == position_id, EWrongPositionAttestation);
+    assert!(withdrawn_venue == from_venue, EWrongSourceAttestation);
     assert!(deposited_venue == to_venue, EWrongVenueAttestation);
-    assert!(value_in >= rotation_value_floor(amount), EValueBelowFloor);
+
+    // Then value. The declared notional is a CEILING on the measured
+    // withdrawal — `begin_rotation_v2` already charged the caps against it, so
+    // a withdrawal larger than it is value the caps never authorized — and the
+    // destination floor is measured against what actually left, never against
+    // what the keeper said.
+    assert!(value_out <= amount, EWithdrawalExceedsNotional);
+    assert!(value_in >= rotation_value_floor(value_out), EValueBelowFloor);
+
     assert!(!dof::exists(&pos.id, to_venue), EVenueOccupied);
 
     dof::add(&mut pos.id, to_venue, new_receipt);
@@ -839,6 +1097,7 @@ public fun end_rotation_v2<R2: key + store>(
         from_venue,
         to_venue,
         amount,
+        value_out,
         value_in,
         ts_ms: clock.timestamp_ms(),
     });
@@ -975,6 +1234,7 @@ public fun new_registry_v2(legacy: &mut RebalanceRegistry, ctx: &mut TxContext) 
 
     let reg = RebalanceRegistryV2 {
         id: object::new(ctx),
+        version: VERSION,
         admin: legacy.admin,
         pending_admin: option::none(),
         workers: vector[],
@@ -994,6 +1254,7 @@ public fun new_registry_v2(legacy: &mut RebalanceRegistry, ctx: &mut TxContext) 
 /// Add a keeper. Duplicates are rejected rather than ignored, so the bound
 /// below counts real keepers and every emitted event is a real transition.
 public fun add_worker_v2(reg: &mut RebalanceRegistryV2, worker: address, ctx: &TxContext) {
+    assert_registry_version(reg);
     assert!(ctx.sender() == reg.admin, ENotOwner);
     assert!(worker != @0x0, ENotOwner);
     assert!(!reg.workers.contains(&worker), EWorkerExists);
@@ -1006,6 +1267,7 @@ public fun add_worker_v2(reg: &mut RebalanceRegistryV2, worker: address, ctx: &T
 
 /// Revoke a keeper. The whole point of a bounded, mutable worker set.
 public fun remove_worker_v2(reg: &mut RebalanceRegistryV2, worker: address, ctx: &TxContext) {
+    assert_registry_version(reg);
     assert!(ctx.sender() == reg.admin, ENotOwner);
     let (found, idx) = reg.workers.index_of(&worker);
     assert!(found, EWorkerNotFound);
@@ -1022,6 +1284,7 @@ public fun set_venue_paused_v2(
     paused: bool,
     ctx: &TxContext,
 ) {
+    assert_registry_version(reg);
     assert!(ctx.sender() == reg.admin, ENotOwner);
     assert!(is_known_venue(venue), EVenueNotAllowed);
     let was_paused = reg.paused_venues & venue_bit(venue) != 0;
@@ -1040,6 +1303,7 @@ public fun set_venue_paused_v2(
 /// touch owner-signed deposits or withdrawals — a pause must never trap a
 /// user's own exit.
 public fun set_rotation_paused(reg: &mut RebalanceRegistryV2, paused: bool, ctx: &TxContext) {
+    assert_registry_version(reg);
     assert!(ctx.sender() == reg.admin, ENotOwner);
     assert!(reg.rotation_paused != paused, ENoStateChange);
 
@@ -1048,6 +1312,13 @@ public fun set_rotation_paused(reg: &mut RebalanceRegistryV2, paused: bool, ctx:
     event::emit(RotationPauseSet { registry_id: reg.id.to_inner(), paused });
 }
 
+/// DELIBERATELY NOT VERSION-GATED, like `accept_` and `cancel_` below. The
+/// version seam is cleared by `migrate_registry_v2`, which only the admin can
+/// call, so gating admin rotation would make a stale registry with a lost admin
+/// key unrecoverable — the seam would have eaten the very recovery path it is
+/// supposed to be survivable by. A stale registry already halts every rotation
+/// at `begin_rotation_v2`, so nothing of value is reachable through here
+/// meanwhile.
 public fun begin_admin_transfer_v2(
     reg: &mut RebalanceRegistryV2,
     new_admin: address,
@@ -1100,19 +1371,45 @@ public fun cancel_admin_transfer_v2(reg: &mut RebalanceRegistryV2, ctx: &TxConte
 // ───────────────────────────────────────────────────────────────────
 // Package functions
 
+/// Mint the sealed attestation for the SOURCE leg of a rotation.
+/// `public(package)` on purpose: only a venue adapter module inside this
+/// package — one that has actually read what `position_id`'s receipt returned
+/// when it was redeemed at `venue` — may call it. `value` must be the measured
+/// withdrawal, because `end_rotation_v2` treats it as the truth about how much
+/// money this rotation is moving.
+public(package) fun new_venue_withdrawal(
+    position_id: ID,
+    venue: u8,
+    value: u64,
+): VenueWithdrawal {
+    assert!(is_known_venue(venue), EVenueNotAllowed);
+    VenueWithdrawal { position_id, venue, value }
+}
+
 /// Mint the sealed attestation that closes a rotation. `public(package)` on
 /// purpose: only a venue adapter module inside this package — one that has
 /// actually read the destination protocol's balance for this position — may
 /// call it. No such adapter is published yet; adding one is a compatible
 /// upgrade (a new module), and is the single change that turns keeper rotation
 /// back on.
-public(package) fun new_venue_deposit(venue: u8, value: u64): VenueDeposit {
+public(package) fun new_venue_deposit(position_id: ID, venue: u8, value: u64): VenueDeposit {
     assert!(is_known_venue(venue), EVenueNotAllowed);
-    VenueDeposit { venue, value }
+    VenueDeposit { position_id, venue, value }
 }
 
 // ───────────────────────────────────────────────────────────────────
 // Private functions
+
+/// The operational version seam, asserted before any other guard at every v2
+/// mutation so a superseded package generation cannot reach a mutation — or
+/// even a guard — on state a newer generation owns.
+fun assert_position_version(pos: &YieldPositionV2) {
+    assert!(pos.version == VERSION, EWrongVersion);
+}
+
+fun assert_registry_version(reg: &RebalanceRegistryV2) {
+    assert!(reg.version == VERSION, EWrongVersion);
+}
 
 /// Bit for `venue` in the `u8` venue bitset.
 ///
@@ -1159,6 +1456,8 @@ public fun rotations_total(pos: &YieldPosition): u64 { pos.rotations_total }
 public fun rebalance_enabled(pos: &YieldPosition): bool { pos.rebalance_enabled }
 public fun holds(pos: &YieldPosition, venue: u8): bool { dof::exists(&pos.id, venue) }
 
+/// The package generation this position is on; `VERSION` is the running one.
+public fun version_v2(pos: &YieldPositionV2): u64 { pos.version }
 public fun owner_v2(pos: &YieldPositionV2): address { pos.owner }
 public fun basis_usdc_v2(pos: &YieldPositionV2): u64 { pos.basis_usdc }
 public fun active_venues_v2(pos: &YieldPositionV2): u8 { pos.active_venues }
@@ -1174,6 +1473,7 @@ public fun registry_admin(reg: &RebalanceRegistry): address { reg.admin }
 public fun is_worker(reg: &RebalanceRegistry, addr: address): bool { reg.workers.contains(&addr) }
 public fun worker_count(reg: &RebalanceRegistry): u64 { reg.workers.length() }
 
+public fun registry_version_v2(reg: &RebalanceRegistryV2): u64 { reg.version }
 public fun registry_admin_v2(reg: &RebalanceRegistryV2): address { reg.admin }
 public fun is_worker_v2(reg: &RebalanceRegistryV2, addr: address): bool {
     reg.workers.contains(&addr)
@@ -1185,6 +1485,10 @@ public fun paused_venues_v2(reg: &RebalanceRegistryV2): u8 { reg.paused_venues }
 /// The legacy registry this package anchors `new_registry_v2` to. Exposed so
 /// ops can verify the compiled pin against the live shared object.
 public fun canonical_legacy_registry(): address { CANONICAL_LEGACY_REGISTRY }
+
+/// The package generation this bytecode enforces. Exposed so ops can tell,
+/// before an upgrade, which live objects still need `migrate_*`.
+public fun package_version(): u64 { VERSION }
 
 // ───────────────────────────────────────────────────────────────────
 // Test-Only Functions
@@ -1199,6 +1503,7 @@ public fun new_registry_v2_for_testing(
 ): RebalanceRegistryV2 {
     RebalanceRegistryV2 {
         id: object::new(ctx),
+        version: VERSION,
         admin,
         pending_admin: option::none(),
         workers: vector[],
@@ -1207,12 +1512,38 @@ public fun new_registry_v2_for_testing(
     }
 }
 
-/// Stand-in for the venue adapter that does not exist yet. Only a test module
-/// — which is part of this package — can reach `new_venue_deposit`, which is
-/// exactly the property `end_rotation_v2` relies on.
+/// Stand-ins for the venue adapters that do not exist yet. Only a test module
+/// — which is part of this package — can reach the `public(package)`
+/// constructors, which is exactly the property `end_rotation_v2` relies on.
 #[test_only]
-public fun new_venue_deposit_for_testing(venue: u8, value: u64): VenueDeposit {
-    new_venue_deposit(venue, value)
+public fun new_venue_withdrawal_for_testing(
+    position_id: ID,
+    venue: u8,
+    value: u64,
+): VenueWithdrawal {
+    new_venue_withdrawal(position_id, venue, value)
+}
+
+#[test_only]
+public fun new_venue_deposit_for_testing(
+    position_id: ID,
+    venue: u8,
+    value: u64,
+): VenueDeposit {
+    new_venue_deposit(position_id, venue, value)
+}
+
+/// Force a v2 object onto a stale generation so the version seam can be tested.
+/// There is no way to mint one on an old generation otherwise: `VERSION` is
+/// compiled, so every object this bytecode creates is already current.
+#[test_only]
+public fun set_position_version_for_testing(pos: &mut YieldPositionV2, version: u64) {
+    pos.version = version;
+}
+
+#[test_only]
+public fun set_registry_version_for_testing(reg: &mut RebalanceRegistryV2, version: u64) {
+    reg.version = version;
 }
 
 #[test_only]

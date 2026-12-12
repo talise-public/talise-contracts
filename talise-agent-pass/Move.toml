@@ -1,0 +1,23 @@
+[package]
+name = "talise_agent_pass"
+edition = "2024"
+version = "0.1.0"
+
+# Talise Agent Passes as APP-BOUND native allowances (sui::allowance, framework
+# v61). A pass is a shared `Allowance<Balance<C>>` the user creates with
+# `allowance::propose_for_app<Balance<C>, AgentPass>`, accepted by this
+# package's `issue`. Because the allowance is bound to `AgentPass`:
+#   - every spend needs this package's `spend_permit`, which refuses while the
+#     `Config` is paused or when the sender isn't the configured spender;
+#   - the `AdminCap` holder can `rotate` any pass to a new spender key without
+#     the user reissuing it;
+#   - `issue` refuses a pass with no expiry, one longer than `max_duration_ms`,
+#     a daily limit above `max_daily_limit`, a window other than 24 hours, or
+#     another spender.
+# Users keep their `AllowanceCap` and revoke with `allowance::revoke` as before.
+# The AdminCap must live OFF the server that holds the spender key.
+
+[dependencies]
+
+[addresses]
+talise_agent_pass = "0x0"

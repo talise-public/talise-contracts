@@ -21,7 +21,7 @@
 ///     siphoned to another vault inside the same PTB.
 module talise::vault;
 
-use sui::{bag::{Self, Bag}, balance::{Self, Balance}, clock::Clock, coin::{Self, Coin}, event, transfer::{Self, Receiving}};
+use sui::{bag::{Self, Bag}, balance::{Self, Balance}, clock::Clock, coin::{Self, Coin}, event, transfer::Receiving};
 use std::{type_name, string::String};
 
 use talise::auto_swap::{
@@ -31,6 +31,7 @@ use talise::auto_swap::{
     AutoSwapRegistryV2,
     AutoSwapCapV2,
     AutoSwapCapV3,
+    AutoSwapCapV4,
 };
 
 // ───────────────────────────────────────────────────────────────────
@@ -46,6 +47,9 @@ const EWrongVault: u64 = 204;
 const EZeroSwapOutput: u64 = 205;
 const EZeroRecipient: u64 = 206;
 const EWrongRegistry: u64 = 207;
+
+// v9 codes. Still append-only, for the same reason.
+const ESlippageExceeded: u64 = 208;
 
 // ───────────────────────────────────────────────────────────────────
 // Objects
@@ -90,21 +94,21 @@ public struct VaultCreated has copy, drop {
     owner: address,
 }
 
-public struct VaultDeposited has copy, drop {
+public struct VaultDeposit has copy, drop {
     vault_id: ID,
     coin_type: vector<u8>,
     amount: u64,
     from: address,
 }
 
-public struct VaultDebited has copy, drop {
+public struct VaultWithdraw has copy, drop {
     vault_id: ID,
     coin_type: vector<u8>,
     amount: u64,
     to: address,
 }
 
-public struct VaultAutoSwapped has copy, drop {
+public struct VaultAutoSwap has copy, drop {
     vault_id: ID,
     from_type: vector<u8>,
     to_type: vector<u8>,
@@ -311,7 +315,7 @@ public(package) fun deposit_balance<T>(
         vault.balances.add(key, balance);
     };
     vault.deposits_total = vault.deposits_total + 1;
-    event::emit(VaultDeposited {
+    event::emit(VaultDeposit {
         vault_id: object::id(vault),
         coin_type: key,
         amount,
@@ -343,7 +347,7 @@ public fun withdraw<T>(
         balance::destroy_zero(empty);
     };
 
-    event::emit(VaultDebited {
+    event::emit(VaultWithdraw {
         vault_id: object::id(vault),
         coin_type: key,
         amount,
@@ -458,7 +462,7 @@ public fun auto_swap_deposit<Dest>(
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
-    event::emit(VaultAutoSwapped {
+    event::emit(VaultAutoSwap {
         vault_id: object::id(vault),
         from_type,
         to_type: key,
@@ -518,7 +522,7 @@ public fun auto_swap_deposit_to_owner<Dest>(
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
-    event::emit(VaultAutoSwapped {
+    event::emit(VaultAutoSwap {
         vault_id: object::id(vault),
         from_type,
         to_type: key,
@@ -601,7 +605,7 @@ public fun auto_swap_deposit_v2<Dest>(
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
-    event::emit(VaultAutoSwapped {
+    event::emit(VaultAutoSwap {
         vault_id: object::id(vault),
         from_type,
         to_type: key,
@@ -643,7 +647,7 @@ public fun auto_swap_deposit_to_owner_v2<Dest>(
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
-    event::emit(VaultAutoSwapped {
+    event::emit(VaultAutoSwap {
         vault_id: object::id(vault),
         from_type,
         to_type: key,
@@ -770,7 +774,7 @@ public fun auto_swap_deposit_v3<Dest>(
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
-    event::emit(VaultAutoSwapped {
+    event::emit(VaultAutoSwap {
         vault_id: object::id(vault),
         from_type,
         to_type: key,
@@ -810,7 +814,7 @@ public fun auto_swap_deposit_to_owner_v3<Dest>(
 
     vault.auto_swaps_total = vault.auto_swaps_total + 1;
 
-    event::emit(VaultAutoSwapped {
+    event::emit(VaultAutoSwap {
         vault_id: object::id(vault),
         from_type,
         to_type: key,
@@ -843,6 +847,231 @@ public fun enable_auto_swap_v3<T>(
         max_per_swap,
         max_per_day,
         expires_at_ms,
+        clock,
+        ctx,
+    );
+
+    transfer::public_share_object(cap);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// v9: extract + deposit variants bound to an owner-set rate floor
+//
+// Every sink through v3 asks one question about the swap output — "is it
+// non-zero?" — and the ticket binds an OBJECT, never a VALUE. So a worker
+// can extract 1_000 Source, sell it, hand back 1 unit of Dest, and close
+// the potato legitimately. `from_amount` was already on the ticket; no
+// sink ever read it for a check, only for the event.
+//
+// `SwapTicketV3` carries the floor the vault owner declared, captured at
+// extract time, and the v4 sinks assert the returned value against it.
+// Carrying it on the ticket is the whole trick: published signatures are
+// frozen, so a sink can only learn a bound its caller did not supply if
+// the bound arrives inside the hot potato. Making it a DISTINCT type also
+// means the type checker, not a runtime assert, prevents opening a swap
+// under a floor and closing it through a sink that ignores one.
+// ═══════════════════════════════════════════════════════════════════
+
+/// Hot potato for the v4 swap path. Same discipline as `SwapTicketV2` —
+/// no abilities, so the PTB cannot end while one is outstanding — plus
+/// the rate floor that the deposit must clear.
+public struct SwapTicketV3 {
+    /// The registry whose worker authorized this extraction.
+    registry_id: ID,
+    /// The vault the ticket was issued against.
+    vault_id: ID,
+    /// Source-type name captured at extract time, threaded to the deposit
+    /// event so the indexer needs no extra RPC.
+    from_type: vector<u8>,
+    /// Source amount extracted, in source-coin decimals. Unlike in v1-v3,
+    /// this is load-bearing: it is the left-hand side of the floor check.
+    from_amount: u64,
+    /// Floor numerator, snapshotted from the cap. Held on the ticket, not
+    /// re-read from the cap at deposit time, so nothing composed later in
+    /// the PTB can lower the bar for a swap already open.
+    min_rate_num: u64,
+    /// Floor denominator, snapshotted from the cap.
+    min_rate_den: u64,
+}
+
+/// v9 variant of `auto_swap_extract_v3`. Requires an `AutoSwapCapV4<Source>`
+/// and stamps that cap's rate floor onto the returned ticket, which is the
+/// only way the sink can find out what the owner will accept.
+public fun auto_swap_extract_v4<Source>(
+    vault: &mut TaliseVault,
+    registry: &mut AutoSwapRegistryV2,
+    cap: &mut AutoSwapCapV4<Source>,
+    amount: u64,
+    clock: &Clock,
+    ctx: &TxContext,
+): (Balance<Source>, SwapTicketV3) {
+    assert!(auto_swap::cap_v4_vault(cap) == object::id(vault), EWrongVault);
+    assert!(amount > 0, EZeroAmount);
+
+    auto_swap::validate_for_swap_v4<Source>(registry, cap, amount, clock, ctx);
+
+    let min_rate_num = auto_swap::cap_v4_min_rate_num(cap);
+    let min_rate_den = auto_swap::cap_v4_min_rate_den(cap);
+
+    let key = type_name::with_defining_ids<Source>().into_string().into_bytes();
+    assert!(vault.balances.contains(key), ETypeNotHeld);
+    let held: &mut Balance<Source> = vault.balances.borrow_mut(key);
+    assert!(balance::value(held) >= amount, EInsufficientBalance);
+    let extracted = balance::split(held, amount);
+
+    if (balance::value(held) == 0) {
+        let empty: Balance<Source> = vault.balances.remove(key);
+        balance::destroy_zero(empty);
+    };
+
+    let ticket = SwapTicketV3 {
+        registry_id: object::id(registry),
+        vault_id: object::id(vault),
+        from_type: key,
+        from_amount: amount,
+        min_rate_num,
+        min_rate_den,
+    };
+
+    (extracted, ticket)
+}
+
+/// v9 variant of `auto_swap_deposit_v3`. Re-checks every identity the swap
+/// was opened under, then the bound v1-v3 never had: the output must clear
+/// the owner's floor, not merely be non-zero.
+public fun auto_swap_deposit_v4<Dest>(
+    vault: &mut TaliseVault,
+    registry: &AutoSwapRegistryV2,
+    output: Balance<Dest>,
+    ticket: SwapTicketV3,
+    clock: &Clock,
+) {
+    auto_swap::assert_dest_allowed<Dest>(registry);
+
+    let SwapTicketV3 {
+        registry_id,
+        vault_id,
+        from_type,
+        from_amount,
+        min_rate_num,
+        min_rate_den,
+    } = ticket;
+    assert!(registry_id == object::id(registry), EWrongRegistry);
+    assert!(vault_id == object::id(vault), EWrongVault);
+
+    let to_amount = balance::value(&output);
+    assert!(to_amount > 0, EZeroSwapOutput);
+    // Cross-multiplied instead of dividing, so a rate below one unit of
+    // Dest per unit of Source is still expressible and nothing rounds in
+    // the worker's favour. Widened to u128 because both products can
+    // exceed u64 long before either factor does.
+    assert!(
+        (to_amount as u128) * (min_rate_den as u128)
+            >= (from_amount as u128) * (min_rate_num as u128),
+        ESlippageExceeded,
+    );
+
+    let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
+    if (vault.balances.contains(key)) {
+        let held: &mut Balance<Dest> = vault.balances.borrow_mut(key);
+        balance::join(held, output);
+    } else {
+        vault.balances.add(key, output);
+    };
+
+    vault.auto_swaps_total = vault.auto_swaps_total + 1;
+
+    event::emit(VaultAutoSwap {
+        vault_id: object::id(vault),
+        from_type,
+        to_type: key,
+        from_amount,
+        to_amount,
+        ts_ms: clock.timestamp_ms(),
+    });
+}
+
+/// v9 variant of `auto_swap_deposit_to_owner_v3`. Routes the output (plus
+/// any stale bag balance of the same type) to `vault.owner`.
+public fun auto_swap_deposit_to_owner_v4<Dest>(
+    vault: &mut TaliseVault,
+    registry: &AutoSwapRegistryV2,
+    output: Balance<Dest>,
+    ticket: SwapTicketV3,
+    clock: &Clock,
+    ctx: &mut TxContext,
+) {
+    auto_swap::assert_dest_allowed<Dest>(registry);
+
+    let SwapTicketV3 {
+        registry_id,
+        vault_id,
+        from_type,
+        from_amount,
+        min_rate_num,
+        min_rate_den,
+    } = ticket;
+    assert!(registry_id == object::id(registry), EWrongRegistry);
+    assert!(vault_id == object::id(vault), EWrongVault);
+
+    // Both guards read the OUTPUT, never the flushed total. A stale bag
+    // balance is not swap proceeds, and letting it count toward the floor
+    // would let an old deposit pay for a new theft.
+    let to_amount = balance::value(&output);
+    assert!(to_amount > 0, EZeroSwapOutput);
+    assert!(
+        (to_amount as u128) * (min_rate_den as u128)
+            >= (from_amount as u128) * (min_rate_num as u128),
+        ESlippageExceeded,
+    );
+
+    let mut total: Balance<Dest> = output;
+    let key = type_name::with_defining_ids<Dest>().into_string().into_bytes();
+    if (vault.balances.contains(key)) {
+        let stale: Balance<Dest> = vault.balances.remove(key);
+        balance::join(&mut total, stale);
+    };
+
+    transfer::public_transfer(coin::from_balance(total, ctx), vault.owner);
+
+    vault.auto_swaps_total = vault.auto_swaps_total + 1;
+
+    event::emit(VaultAutoSwap {
+        vault_id: object::id(vault),
+        from_type,
+        to_type: key,
+        from_amount,
+        to_amount,
+        ts_ms: clock.timestamp_ms(),
+    });
+}
+
+/// v9 cap-enable. Same shape as `enable_auto_swap_v3` — the registry is
+/// taken by reference purely to bind its id — plus the rate floor, which
+/// only the vault owner ever gets to choose. `min_rate_den == 0` (and a
+/// zero numerator) are rejected inside `auto_swap::new_cap_v4`.
+public fun enable_auto_swap_v4<T>(
+    vault: &TaliseVault,
+    registry: &AutoSwapRegistryV2,
+    max_per_swap: u64,
+    max_per_day: u64,
+    expires_at_ms: u64,
+    min_rate_num: u64,
+    min_rate_den: u64,
+    clock: &Clock,
+    ctx: &mut TxContext,
+) {
+    assert!(ctx.sender() == vault.owner, ENotOwner);
+
+    let cap = auto_swap::new_cap_v4<T>(
+        registry,
+        object::id(vault),
+        vault.owner,
+        max_per_swap,
+        max_per_day,
+        expires_at_ms,
+        min_rate_num,
+        min_rate_den,
         clock,
         ctx,
     );

@@ -4,7 +4,7 @@
 module talise::send;
 
 use std::string::String;
-use sui::{clock::Clock, coin::{Self, Coin}};
+use sui::{clock::Clock, coin::Coin};
 use talise::receipt;
 
 const EZeroAmount: u64 = 1;
@@ -20,11 +20,18 @@ const MAX_MEMO_BYTES: u64 = 80;
 ///
 /// `@0x0` is rejected: no key can sign for it, so a send there destroys the
 /// coin while still minting a receipt that says it was delivered.
+/// PARAMETER ORDER IS FROZEN. `(coin, recipient, asset, memo, clock, ctx)`
+/// is what v7 published, and a `compatible` upgrade may not change a
+/// published signature — Sui rejects the whole transaction.
+///
+/// A lint pass once reordered this to put `recipient` last for readability.
+/// That is a breaking ABI change. `send_v2` below already carries the
+/// improved order; this one must stay as deployed.
 public fun send<T>(
     coin: Coin<T>,
+    recipient: address,
     asset: String,
     memo: String,
-    recipient: address,
     clock: &Clock,
     ctx: &mut TxContext,
 ) {

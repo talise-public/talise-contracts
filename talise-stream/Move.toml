@@ -1,0 +1,28 @@
+[package]
+name = "talise_stream"
+edition = "2024"
+version = "0.1.0"
+
+# Talise streams: pay someone over time in USDsui, with no Talise key holding
+# the money. A `Stream<T>` shared object holds the whole amount; the Sui Clock
+# decides how much of it the recipient has earned; anyone may push the earned
+# part to the recipient (`claim_accrued`), and only the sender can pause,
+# resume or cancel (cancel always pays the recipient what they have earned
+# first).
+#
+# Fresh package rather than another upgrade of `talise_pay` because no
+# upgrade can retire what the two published talise_pay lineages already
+# expose: Sui keeps every package version callable, and both lineages still
+# carry the original `cancel_and_withdraw(stream)`, which refunds the WHOLE
+# escrow to the sender, earned tranches included. A new lineage starts with
+# only the safe entry points. Streams only: cheques stay on talise_pay
+# lineage B, so publishing this mints no second ChequeRegistry.
+#
+# Custody note: whoever holds this package's UpgradeCap can publish code that
+# reads every Stream's escrow. Hold it in the multisig, or make the package
+# immutable once the launch tests pass. See docs/contracts/STREAM-LAUNCH.md.
+
+[dependencies]
+
+[addresses]
+talise_stream = "0x0"

@@ -17,9 +17,9 @@ fun send_transfers_and_mints_receipt() {
         let coin = coin::mint_for_testing<SUI>(1_000_000_000, ctx);
         send::send<SUI>(
             coin,
+            RECIPIENT,
             string::utf8(b"SUI"),
             string::utf8(b"for groceries"),
-            RECIPIENT,
             &c,
             ctx,
         );
@@ -37,9 +37,9 @@ fun send_rejects_zero_amount() {
         let coin = coin::mint_for_testing<SUI>(0, ctx);
         send::send<SUI>(
             coin,
+            RECIPIENT,
             string::utf8(b"SUI"),
             string::utf8(b""),
-            RECIPIENT,
             &c,
             ctx,
         );
@@ -58,9 +58,9 @@ fun send_rejects_long_memo() {
         let m = b"012345678901234567890123456789012345678901234567890123456789012345678901234567890";
         send::send<SUI>(
             coin,
+            RECIPIENT,
             string::utf8(b"SUI"),
             string::utf8(m),
-            RECIPIENT,
             &c,
             ctx,
         );
@@ -80,9 +80,9 @@ fun send_rejects_zero_address() {
         let coin = coin::mint_for_testing<SUI>(1_000, ctx);
         send::send<SUI>(
             coin,
+            @0x0,
             string::utf8(b"SUI"),
             string::utf8(b""),
-            @0x0,
             &c,
             ctx,
         );
